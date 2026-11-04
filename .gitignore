@@ -1,1 +1,18 @@
 .venv/
+
+# Secrets / credentials (never commit)
+.env
+
+# Caches
+__pycache__/
+.pytest_cache/
+
+# Generated runtime outputs / artifacts
+*.csv
+data/
+monitor_output/
+*.png
+*.json
+
+# Legacy snapshot (no unique source; kept locally, not versioned)
+.backup/
