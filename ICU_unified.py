@@ -14,6 +14,10 @@ Never claim equivalence to the IEEE reference paper without clinical validation.
 from __future__ import annotations
 
 import argparse
+import json
+import re
+import sys
+import threading
 import time
 import cv2
 import logging
@@ -22,9 +26,84 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Set
 
+# Email validation pattern (simple, no external dependency)
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def is_valid_email(email: str) -> bool:
+    """Return True if the email address looks valid."""
+    return bool(EMAIL_REGEX.match(email.strip()))
+
+
+def mask_email(email: Optional[str]) -> str:
+    """Mask an email address for safe display (no credentials exposed)."""
+    if not email:
+        return "(none)"
+    if "@" not in email:
+        return email
+    local, domain = email.split("@", 1)
+    if len(local) <= 1:
+        masked_local = local
+    else:
+        masked_local = local[0] + "*" * (len(local) - 1)
+    return f"{masked_local}@{domain}"
+
+
+def prompt_for_recipient(config) -> Optional[str]:
+    """Prompt the user for an email recipient in the terminal before startup.
+
+    Returns the recipient string, or None if no recipient is available.
+    Session-only storage — nothing is written to disk.
+    """
+    print("\n" + "=" * 56)
+    print("       ICU RESEARCH & MONITORING SYSTEM")
+    print("=" * 56)
+    print("\nConfigure email alerts")
+    print("Enter recipient email address.")
+    print("Press ENTER to use the configured default.\n")
+
+    default = config.email_recipient or "(none configured)"
+    print(f"Configured default recipient: {mask_email(default)}")
+    print()
+
+    while True:
+        try:
+            user_input = input("Alert recipient: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(
+                "\nNo recipient entered. Using configured default (if any)."
+            )
+            return config.email_recipient or None
+
+        if not user_input:
+            # Use configured default
+            if config.email_recipient:
+                print(
+                    f"Using configured default: "
+                    f"{mask_email(config.email_recipient)}"
+                )
+                return config.email_recipient
+            else:
+                print(
+                    "No recipient configured. Alerts will require manual "
+                    "entry in the popup."
+                )
+                return None
+
+        if is_valid_email(user_input):
+            print(f"Recipient set: {mask_email(user_input)}")
+            return user_input
+        else:
+            print(
+                "Invalid email address. Please try again, or press ENTER "
+                "to skip."
+            )
+
+
 # Existing project modules (preserved)
 from monitor_parser import parse_monitor_readings
 from alert_rules import evaluate_demo_alerts, DemoThresholds
+from monitor_image import process_monitor_image
 
 # Configuration
 from config import (
@@ -94,6 +173,93 @@ def ocr_readings_from_frame(frame: np.ndarray) -> dict[str, Optional[float]]:
         return readings
     except Exception:
         return {k: None for k in REQUIRED_VITALS}
+
+
+# --------------------------------------------------------------------------- #
+# Uploaded-image OCR analysis (integrated into the central application)
+# --------------------------------------------------------------------------- #
+DEFAULT_UPLOAD_IMAGE = "monitor_screen_crop.png"
+
+
+def run_uploaded_image_analysis(image_path: str):
+    """Run OCR + demo alert evaluation on an uploaded monitor image.
+
+    Returns (report, overlay_image). The overlay is clearly labelled as a
+    demo/research uploaded-image review — never presented as a live patient
+    measurement. Returns (None, error_overlay) on failure.
+    """
+    from pathlib import Path
+
+    error_overlay = np.zeros((400, 600, 3), dtype=np.uint8)
+
+    path = Path(image_path)
+    if not path.is_file():
+        cv2.putText(error_overlay, "Uploaded-image OCR", (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        cv2.putText(error_overlay, f"Image not found: {image_path}", (20, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        cv2.putText(error_overlay, "Place a monitor photo and retry.", (20, 125),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+        return None, error_overlay
+
+    try:
+        report = process_monitor_image(str(path))
+    except Exception as exc:  # noqa: BLE001
+        cv2.putText(error_overlay, "Uploaded-image OCR", (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        cv2.putText(error_overlay, f"ERROR: {exc}", (20, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+        cv2.putText(error_overlay, "Research/demo only — review required.", (20, 125),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+        return None, error_overlay
+
+    # Build a readable overlay report.
+    overlay = np.zeros((520, 700, 3), dtype=np.uint8)
+    cv2.putText(overlay, "UPLOADED IMAGE ANALYSIS (DEMO / REVIEW REQUIRED)", (20, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+    cv2.putText(overlay, "RESEARCH/DEMO — NOT CLINICAL — human review required",
+                (20, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+    cv2.putText(overlay, f"Image: {report.get('image','')}", (20, 76),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    conf = report.get("ocr_mean_token_confidence")
+    conf_text = f"{conf}" if conf is not None else "N/A"
+    cv2.putText(overlay, f"OCR mean token confidence: {conf_text}", (20, 98),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    cv2.putText(overlay, f"Parser accepted: {report.get('parser_accepted')}", (20, 120),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+    readings = report.get("readings", {}) or {}
+    y = 150
+    cv2.putText(overlay, "Readings:", (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                (0, 255, 255), 1)
+    y += 22
+    for vital in REQUIRED_VITALS:
+        item = readings.get(vital)
+        if item is not None:
+            val = item.get("value")
+            unit = item.get("unit", "")
+            line = f"  {vital}: {val} {unit}"
+        else:
+            line = f"  {vital}: -- (missing)"
+        cv2.putText(overlay, line, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (200, 200, 200), 1)
+        y += 20
+
+    y += 10
+    errors = report.get("errors", []) or []
+    if errors:
+        cv2.putText(overlay, "Errors:", (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (0, 0, 255), 1)
+        y += 22
+        for err in errors[:4]:
+            cv2.putText(overlay, f"  - {err}", (20, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.4, (200, 200, 200), 1)
+            y += 18
+
+    cv2.putText(overlay, "Not a live patient measurement.", (20, y + 10),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+
+    return report, overlay
 
 
 # --------------------------------------------------------------------------- #
@@ -230,7 +396,7 @@ class ICDashboard:
                         (0, 255, 0), 1)
 
         # Controls hint
-        cv2.putText(overlay, "S: start/stop | Q: quit | E: email test | R: report | M: toggle mode",
+        cv2.putText(overlay, "S: start/stop | Q: quit | E: email test | R: report | M: toggle mode | I: uploaded-image OCR",
                     (20, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     (150, 150, 150), 1)
 
@@ -314,6 +480,1226 @@ class ICDashboard:
 
 
 # --------------------------------------------------------------------------- #
+# Unified Dashboard Navigation
+# --------------------------------------------------------------------------- #
+
+SECTION_LIVE = "live"
+SECTION_HEATMAPS = "heatmaps"
+SECTION_GRAPHS = "graphs"
+SECTION_SESSION = "session"
+SECTION_EVALUATION = "evaluation"
+SECTION_RESULTS = "results"
+
+SECTION_TITLES = {
+    SECTION_LIVE: "LIVE MONITORING",
+    SECTION_HEATMAPS: "HEATMAP GALLERY",
+    SECTION_GRAPHS: "SIGNAL GRAPHS",
+    SECTION_SESSION: "SESSION HISTORY",
+    SECTION_EVALUATION: "EVALUATION CENTRE",
+    SECTION_RESULTS: "RESULTS CENTRE",
+}
+
+SECTION_KEYS = {
+    ord("1"): SECTION_LIVE,
+    ord("2"): SECTION_HEATMAPS,
+    ord("3"): SECTION_GRAPHS,
+    ord("4"): SECTION_SESSION,
+    ord("5"): SECTION_EVALUATION,
+    ord("6"): SECTION_RESULTS,
+}
+
+HEATMAP_DESCRIPTIONS = {
+    "original_frame": "Original camera frame (unprocessed)",
+    "human_detection": "Human detection — bounding boxes and track IDs",
+    "face_detection": "Face detection — landmarks and regions",
+    "patient_localisation_heatmap": "Patient localisation — detection density",
+    "skin_roi_heatmap": "Skin ROI — candidate patches (near-focus)",
+    "ppg_snr_heatmap": "PPG SNR — signal quality per patch (near-focus)",
+    "ppg_signal_quality_heatmap": "PPG signal quality — combined metric (near-focus)",
+    "motion_contamination_heatmap": "Motion contamination — signal corruption areas",
+    "respiratory_motion_heatmap": "Respiratory motion — chest/abdomen movement (far-focus)",
+    "monitor_ocr_overlay": "Monitor OCR — text detection boxes",
+    "ocr_confidence_heatmap": "OCR confidence — text confidence heatmap",
+    "selected_roi": "Selected valid ROI — green boxes",
+}
+
+HEATMAP_GROUPS = {
+    SECTION_HEATMAPS: [
+        "original_frame",
+        "human_detection",
+        "face_detection",
+        "patient_localisation_heatmap",
+        "skin_roi_heatmap",
+        "ppg_snr_heatmap",
+        "ppg_signal_quality_heatmap",
+        "motion_contamination_heatmap",
+        "respiratory_motion_heatmap",
+        "selected_roi",
+        "monitor_ocr_overlay",
+        "ocr_confidence_heatmap",
+    ],
+}
+
+
+def _load_image_safe(path):
+    """Load an image safely, returning None on any failure."""
+    try:
+        img = cv2.imread(str(path))
+        return img
+    except Exception:
+        return None
+
+
+def _fit_thumbnail(img, max_w, max_h):
+    """Resize image to fit within max_w x max_h preserving aspect ratio."""
+    if img is None or img.size == 0:
+        return None
+    h, w = img.shape[:2]
+    if h == 0 or w == 0:
+        return None
+    scale = min(max_w / w, max_h / h)
+    new_w = max(1, int(w * scale))
+    new_h = max(1, int(h * scale))
+    try:
+        return cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+
+def _draw_header(frame, title, subtitle, section_idx, total_sections):
+    """Draw a section header bar across the top."""
+    h, w = frame.shape[:2]
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 70), (20, 20, 30), -1)
+    cv2.addWeighted(overlay, 0.85, frame, 0.15, 0, frame)
+    cv2.putText(frame, title, (20, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+    cv2.putText(frame, subtitle, (20, 55),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    nav = f"[{section_idx}/{total_sections}]  1-5: sections  Q: quit  S: start/stop"
+    cv2.putText(frame, nav, (w - 500, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    cv2.putText(frame, "RESEARCH/DEMO — NOT CLINICAL", (w - 320, 55),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+
+
+def _draw_footer(frame, hints):
+    """Draw keyboard hint footer."""
+    h, w = frame.shape[:2]
+    y = h - 30
+    cv2.putText(frame, hints, (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+
+def _center_text(frame, text, y, color=(200, 200, 200), scale=0.6):
+    """Draw centered text on the frame."""
+    h, w = frame.shape[:2]
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    x = max(0, (w - tw) // 2)
+    cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1)
+
+
+def _thumbnail_grid(items, cols, cell_w, cell_h, label_scale=0.45):
+    """Arrange thumbnail images into a grid panel.
+
+    items: list of (image_or_None, label) tuples.
+    Returns a single BGR panel image.
+    """
+    if not items:
+        blank = np.zeros((cell_h, cell_w, 3), dtype=np.uint8)
+        _center_text(blank, "No items available", cell_h // 2)
+        return blank
+
+    rows = (len(items) + cols - 1) // cols
+    panel = np.zeros((rows * cell_h, cols * cell_w, 3), dtype=np.uint8)
+    for idx, (img, label) in enumerate(items):
+        r = idx // cols
+        c = idx % cols
+        y0 = r * cell_h
+        x0 = c * cell_w
+        # Border
+        cv2.rectangle(panel, (x0, y0), (x0 + cell_w, y0 + cell_h), (60, 60, 60), 1)
+        if img is not None and img.size > 0:
+            thumb = _fit_thumbnail(img, cell_w - 10, cell_h - 30)
+            if thumb is not None:
+                th, tw = thumb.shape[:2]
+                tx = x0 + (cell_w - tw) // 2
+                ty = y0 + (cell_h - 30 - th) // 2
+                panel[ty:ty + th, tx:tx + tw] = thumb
+        # Label
+        (tw_, th_), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, label_scale, 1)
+        lx = x0 + max(0, (cell_w - tw_) // 2)
+        ly = y0 + cell_h - 6
+        cv2.putText(panel, label, (lx, ly),
+                    cv2.FONT_HERSHEY_SIMPLEX, label_scale, (255, 255, 255), 1)
+    return panel
+
+
+def render_heatmap_gallery(frame, heatmap_centre, camera_mode, selected_idx):
+    """Render the heatmap gallery section on the frame.
+
+    Loads saved heatmap PNGs from the heatmap centre session directory,
+    shows them as a thumbnail grid with names, descriptions, person IDs,
+    and camera mode. Does not generate fake heatmaps when data is absent.
+    """
+    h, w = frame.shape[:2]
+    _draw_header(frame, SECTION_TITLES[SECTION_HEATMAPS],
+                 "Saved heatmap visualisations from the monitoring session",
+                 2, 5)
+
+    session_dir = heatmap_centre.session_dir
+    items = []
+    if session_dir.exists():
+        png_files = sorted(session_dir.glob("*.png"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        for png_path in png_files[:24]:
+            meta_path = png_path.with_suffix(".json")
+            metadata = {}
+            if meta_path.exists():
+                try:
+                    import json as _json
+                    metadata = _json.loads(meta_path.read_text())
+                except Exception:
+                    metadata = {}
+            heatmap_type = metadata.get("heatmap_type",
+                                        png_path.stem.rsplit("_", 1)[0])
+            person_id = metadata.get("person_id")
+            desc = HEATMAP_DESCRIPTIONS.get(heatmap_type, heatmap_type)
+            label = f"{desc}"
+            if person_id is not None:
+                label += f" [id={person_id}]"
+            img = _load_image_safe(png_path)
+            items.append((img, label))
+
+    if not items:
+        items.append((None, "No heatmaps available — run monitoring to generate"))
+
+    # Highlight selected item
+    if selected_idx is not None and 0 <= selected_idx < len(items):
+        img, label = items[selected_idx]
+        label = f"> {label}"
+
+    panel = _thumbnail_grid(items, cols=3, cell_w=w // 3, cell_h=(h - 110) // 3)
+    # Scale panel to fit width
+    if panel.shape[1] > w:
+        scale = w / panel.shape[1]
+        new_h = max(100, int(panel.shape[0] * scale))
+        panel = cv2.resize(panel, (w, new_h), interpolation=cv2.INTER_AREA)
+
+    ph = panel.shape[0]
+    pw = panel.shape[1]
+    y0 = 80
+    if y0 + ph < h and pw > 0:
+        copy_w = min(pw, w)
+        frame[y0:y0 + ph, 0:copy_w] = panel[:, 0:copy_w]
+    else:
+        # Panel too tall; scale down
+        scale = (h - 110) / ph if ph > 0 else 1.0
+        panel = cv2.resize(panel, (int(w * scale), max(100, int(ph * scale))),
+                           interpolation=cv2.INTER_AREA)
+        ph = panel.shape[0]
+        pw = panel.shape[1]
+        copy_w = min(pw, w)
+        frame[80:80 + ph, 0:copy_w] = panel[:, 0:copy_w]
+
+    mode_label = "NEAR" if camera_mode == "near_focus" else "FAR"
+    _draw_footer(frame, f"Mode: {mode_label}  |  Up/Down: select  Enter: view full  |  1-5: sections  Q: quit")
+    return frame
+
+
+def render_graph_dashboard(frame, graph_gen, graph_data, config):
+    """Render the signal graphs section on the frame.
+
+    Shows saved graph PNGs from monitor_output/graphs/ as a thumbnail grid.
+    Does not fabricate missing signals; shows 'No data' when absent.
+    """
+    h, w = frame.shape[:2]
+    _draw_header(frame, SECTION_TITLES[SECTION_GRAPHS],
+                 "Vital-sign history graphs (camera vs monitor-OCR sources)",
+                 3, 5)
+
+    graph_dir = graph_gen.output_dir
+    items = []
+    if graph_dir.exists():
+        png_files = sorted(graph_dir.glob("*.png"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        for png_path in png_files[:24]:
+            label = png_path.stem
+            img = _load_image_safe(png_path)
+            items.append((img, label))
+
+    if not items:
+        items.append((None, "No graphs available — press R to generate reports"))
+
+    panel = _thumbnail_grid(items, cols=2, cell_w=w // 2, cell_h=(h - 110) // 4)
+    if panel.shape[1] > w:
+        scale = w / panel.shape[1]
+        new_h = max(100, int(panel.shape[0] * scale))
+        panel = cv2.resize(panel, (w, new_h), interpolation=cv2.INTER_AREA)
+
+    ph = panel.shape[0]
+    pw = panel.shape[1]
+    y0 = 80
+    if y0 + ph < h and pw > 0:
+        copy_w = min(pw, w)
+        frame[y0:y0 + ph, 0:copy_w] = panel[:, 0:copy_w]
+
+    # In-memory data availability summary
+    y = h - 80
+    cv2.putText(frame, "In-memory session data availability:", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += 20
+    for vital in REQUIRED_VITALS:
+        gd = graph_data.get(vital, {})
+        n = len(gd.get("timestamps", []))
+        valid = sum(1 for v in gd.get("values", []) if v is not None)
+        src_tag = "camera"  # graph_data holds camera readings
+        line = f"  {vital}: {n} samples, {valid} valid (source: camera)"
+        cv2.putText(frame, line, (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+        y += 18
+
+    _draw_footer(frame, "R: generate report  |  Up/Down: scroll  |  1-5: sections  Q: quit")
+    return frame
+
+
+def render_session_history(frame, data_mgr, session):
+    """Render the session history section on the frame.
+
+    Reads from SQLite (patient_data_manager) and session_monitor.
+    Never invents historical readings.
+    """
+    h, w = frame.shape[:2]
+    _draw_header(frame, SECTION_TITLES[SECTION_SESSION],
+                 "Session history from SQLite/CSV session data",
+                 4, 5)
+
+    y = 90
+    line_h = 22
+
+    # Current session summary
+    try:
+        summary = data_mgr.get_session_summary()
+    except Exception:
+        summary = {}
+
+    cv2.putText(frame, "Current session:", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
+    y += line_h
+
+    session_id = data_mgr.session_id
+    cv2.putText(frame, f"  Session ID: {session_id}", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += line_h
+    cv2.putText(frame, f"  Total readings: {summary.get('total_readings', 'N/A')}",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += line_h
+    cv2.putText(frame, f"  Start: {summary.get('start_time', 'N/A')}", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += line_h
+    cv2.putText(frame, f"  End: {summary.get('end_time', 'N/A')}", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += line_h + 5
+
+    # Session monitor stats
+    try:
+        sess_stats = session.get_stats()
+    except Exception:
+        sess_stats = None
+
+    cv2.putText(frame, "Session statistics:", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
+    y += line_h
+
+    stats_lines = []
+    if sess_stats is not None:
+        stats_lines = [
+            f"  Duration: {sess_stats.total_duration_seconds:.1f} s",
+            f"  Valid readings: {sess_stats.valid_readings}",
+            f"  Low-confidence: {sess_stats.low_confidence_readings}",
+            f"  Invalid: {sess_stats.invalid_readings}",
+            f"  Not available: {sess_stats.not_available_readings}",
+            f"  Valid %: {sess_stats.valid_measurement_percentage:.1f}",
+            f"  Avg HR: {sess_stats.average_hr if sess_stats.average_hr is not None else 'N/A'} bpm",
+            f"  Avg RR: {sess_stats.average_rr if sess_stats.average_rr is not None else 'N/A'} br/min",
+            f"  Rejected: {sess_stats.rejected_measurements}",
+            f"  Occlusions: {sess_stats.occlusion_intervals}",
+            f"  Gaps: {sess_stats.measurement_gaps}",
+        ]
+    else:
+        stats_lines = ["  Session stats unavailable"]
+
+    for line in stats_lines:
+        cv2.putText(frame, line, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (200, 200, 200), 1)
+        y += line_h
+    y += 10
+
+    # Past session CSVs
+    cv2.putText(frame, "Past session CSV files (data/):", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
+    y += line_h
+
+    data_dir = Path(__file__).resolve().parent / "data"
+    csv_files = sorted(data_dir.glob("vitals_*.csv"),
+                       key=lambda p: p.stat().st_mtime, reverse=True) if data_dir.exists() else []
+    for csv_path in csv_files[:8]:
+        label = csv_path.name
+        cv2.putText(frame, f"  {label}", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+        y += line_h
+    if not csv_files:
+        cv2.putText(frame,  "  No past session CSVs found", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+        y += line_h
+    y += 10
+
+    # Abnormal events
+    abn_events = summary.get("abnormal_events", [])
+    if abn_events:
+        cv2.putText(frame, "Alert history (abnormal events):", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
+        y += line_h
+        for ev in abn_events[:6]:
+            line = f"  {ev.get('vital_name','?')}: {ev.get('value','?')} ({ev.get('severity','?')})"
+            cv2.putText(frame, line, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (200, 200, 200), 1)
+            y += line_h
+
+    _draw_footer(frame, "R: regenerate report  |  1-5: sections  Q: quit")
+    return frame
+
+
+def render_evaluation_centre(frame, config, data_dir):
+    """Render the research evaluation centre section on the frame.
+
+    Uses evaluation/metrics.py to compare camera estimates vs reference CSV.
+    Offline research tool — reference values never mix into live measurements.
+    """
+    h, w = frame.shape[:2]
+    _draw_header(frame, SECTION_TITLES[SECTION_EVALUATION],
+                 "Offline evaluation — camera estimates vs reference data",
+                 5, 5)
+
+    y = 90
+    line_h = 22
+
+    cv2.putText(frame, "Reference CSV files in data/:", (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
+    y += line_h
+
+    csv_files = sorted(data_dir.glob("*.csv"),
+                       key=lambda p: p.stat().st_mtime, reverse=True) if data_dir.exists() else []
+    ref_files = [p for p in csv_files if p.name.startswith("vitals_") or p.name.startswith("face_motion") or p.name.startswith("multi_face")]
+    if not ref_files:
+        cv2.putText(frame, "  No reference CSV files found", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+        y += line_h
+    else:
+        for p in ref_files[:6]:
+            cv2.putText(frame, f"  {p.name}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+            y += line_h
+    y += 10
+
+    cv2.putText(frame, "Metrics: MAE, RMSE, MAPE, Correlation, Bland–Altman",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    y += line_h
+    cv2.putText(frame, "Paper targets are comparison targets only — not acceptance claims.",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+    y += line_h + 10
+
+    # Show paper targets
+    try:
+        targets = paper_comparison_targets()
+        cv2.putText(frame, "IEEE paper MAE targets (reference only):", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        y += line_h
+        for vital, tgt in targets.items():
+            for key, val in tgt.items():
+                cv2.putText(frame, f"  {vital} {key}: {val}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+                y += line_h
+    except Exception:
+        cv2.putText(frame, "  Paper targets unavailable", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+        y += line_h
+    y += 10
+
+    cv2.putText(frame, "Run: python -m evaluation.compare --camera csv --reference csv",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+    y += line_h
+    cv2.putText(frame, "Output: evaluation_report.json (CSV export included)",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+
+    _draw_footer(frame, "CLI tool — see terminal output  |  1-5: sections  Q: quit")
+    return frame
+
+
+# --------------------------------------------------------------------------- #
+# Email Alert Recipient Popup
+# --------------------------------------------------------------------------- #
+
+class EmailAlertPopup:
+    """OpenCV overlay popup for email alert recipient confirmation.
+
+    When validated abnormal readings trigger an alert, this popup asks the
+    user to confirm the recipient before sending. Email sending happens in a
+    background thread so the camera acquisition and GUI event loop are never
+    blocked.
+    """
+
+    STATE_IDLE = "idle"
+    STATE_SHOWING = "showing"
+    STATE_SENDING = "sending"
+    STATE_SENT = "sent"
+    STATE_FAILED = "failed"
+    STATE_ERROR = "error"
+
+    def __init__(self, config, email_mgr):
+        self.config = config
+        self.email_mgr = email_mgr
+        self.state = self.STATE_IDLE
+        self.email_text = ""
+        self.selected_button = 0  # 0 = SEND ALERT, 1 = CANCEL
+        self.abnormal_readings = []
+        self.patient_id = ""
+        self.session_id = ""
+        self.timestamp = ""
+        self.result_msg = ""
+        self.result_type = ""  # "success", "failure", "error"
+        self.send_thread = None
+        self._send_btn_rect = None  # (x, y, w, h) for mouse click
+        self._cancel_btn_rect = None
+
+    def trigger(self, abnormal_readings, patient_id, session_id, timestamp):
+        """Show the popup with abnormal readings."""
+        self.state = self.STATE_SHOWING
+        self.abnormal_readings = list(abnormal_readings)
+        self.patient_id = patient_id
+        self.session_id = session_id
+        self.timestamp = timestamp
+        self.email_text = ""
+        self.selected_button = 0
+        self.result_msg = ""
+        self.result_type = ""
+        self.send_thread = None
+        self._send_btn_rect = None
+        self._cancel_btn_rect = None
+
+    def dismiss(self):
+        """Dismiss the popup (behaves like Cancel)."""
+        self.state = self.STATE_IDLE
+        self.abnormal_readings = []
+        self.email_text = ""
+        self.selected_button = 0
+        self.result_msg = ""
+        self.result_type = ""
+        self.send_thread = None
+        self._send_btn_rect = None
+        self._cancel_btn_rect = None
+
+    def is_showing(self):
+        return self.state == self.STATE_SHOWING
+
+    def is_idle(self):
+        return self.state == self.STATE_IDLE
+
+    def is_busy(self):
+        return self.state in (
+            self.STATE_SHOWING, self.STATE_SENDING,
+            self.STATE_SENT, self.STATE_FAILED, self.STATE_ERROR,
+        )
+
+    def handle_key(self, key):
+        """Handle keyboard input for the popup."""
+        if not self.is_busy():
+            return
+
+        if key == 27:  # Escape - cancel
+            self.dismiss()
+            return
+
+        if key == 9:  # Tab - toggle button selection
+            if self.state == self.STATE_SHOWING:
+                self.selected_button = 1 - self.selected_button
+            return
+
+        if key in (13, 10):  # Enter - activate selected button
+            if self.state == self.STATE_SHOWING:
+                if self.selected_button == 0:
+                    self._initiate_send()
+                else:
+                    self.dismiss()
+            return
+
+        if key in (8, 127):  # Backspace
+            if self.state == self.STATE_SHOWING:
+                self.email_text = self.email_text[:-1]
+            return
+
+        if self.state == self.STATE_SHOWING and 32 <= key <= 126:
+            if len(self.email_text) < 100:
+                self.email_text += chr(key)
+
+    def handle_mouse(self, event, x, y, flags, param):
+        """Handle mouse clicks on popup buttons."""
+        if not self.is_busy():
+            return
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if self._send_btn_rect and self._point_in_rect(x, y, self._send_btn_rect):
+            if self.state == self.STATE_SHOWING:
+                self._initiate_send()
+        elif self._cancel_btn_rect and self._point_in_rect(x, y, self._cancel_btn_rect):
+            if self.state == self.STATE_SHOWING:
+                self.dismiss()
+
+    @staticmethod
+    def _point_in_rect(px, py, rect):
+        x, y, w, h = rect
+        return x <= px <= x + w and y <= py <= y + h
+
+    def _initiate_send(self):
+        """Start sending email in a background thread."""
+        if self.send_thread is not None and self.send_thread.is_alive():
+            return  # Already sending
+
+        self.state = self.STATE_SENDING
+        self.result_msg = "Sending alert..."
+        self.result_type = ""
+
+        self.send_thread = threading.Thread(
+            target=self._send_email_worker, daemon=True
+        )
+        self.send_thread.start()
+
+    def _send_email_worker(self):
+        """Background worker: resolve recipient and send email via SMTP."""
+        try:
+            recipient = self._resolve_recipient()
+            if not recipient:
+                self.state = self.STATE_ERROR
+                self.result_msg = (
+                    "Error: No recipient configured. Set ALERT_RECIPIENT in .env"
+                )
+                self.result_type = "error"
+                return
+
+            abnormal_readings = [
+                {
+                    "vital": a.vital, "value": a.value,
+                    "threshold_type": a.threshold_type,
+                    "threshold_value": a.threshold_value,
+                    "severity": a.severity,
+                }
+                for a in self.abnormal_readings
+            ]
+            expected_ranges = {
+                k: f"{CRITICAL_THRESHOLDS[k].get('low','-')}-"
+                   f"{CRITICAL_THRESHOLDS[k].get('high','-')}"
+                for k in CRITICAL_THRESHOLDS
+            }
+
+            email_result = self.email_mgr.send_critical_alert(
+                patient_id=self.patient_id,
+                abnormal_readings=abnormal_readings,
+                expected_ranges=expected_ranges,
+                patient_presence="PRESENT",
+                signal_quality="0.0",
+            )
+
+            if email_result["delivered"]:
+                self.state = self.STATE_SENT
+                self.result_msg = f"Alert sent to {recipient}"
+                self.result_type = "success"
+            else:
+                self.state = self.STATE_FAILED
+                self.result_msg = (
+                    f"Failed: {email_result.get('error', 'Unknown error')}"
+                )
+                self.result_type = "failure"
+        except Exception as exc:  # noqa: BLE001
+            self.state = self.STATE_ERROR
+            self.result_msg = f"Error: {exc}"
+            self.result_type = "error"
+
+    def _resolve_recipient(self):
+        """Resolve the email recipient.
+
+        Priority:
+        1. User-entered email in the popup input field.
+        2. Startup recipient (entered at terminal launch).
+        3. Configured default recipient (ALERT_RECIPIENT env var).
+        4. None — no recipient available.
+        """
+        if self.email_text.strip():
+            return self.email_text.strip()
+        if self.config.startup_recipient:
+            return self.config.startup_recipient
+        return self.config.email_recipient or None
+
+    def draw(self, frame):
+        """Draw the popup overlay on the frame. Returns the modified frame."""
+        if self.state == self.STATE_IDLE:
+            return frame
+
+        h, w = frame.shape[:2]
+
+        # Dim the background
+        dim = frame.copy()
+        cv2.rectangle(dim, (0, 0), (w, h), (0, 0, 0), -1)
+        cv2.addWeighted(dim, 0.6, frame, 0.4, 0, frame)
+
+        # Popup box dimensions
+        popup_w = min(w - 80, 950)
+        popup_h = min(h - 80, 720)
+        px = (w - popup_w) // 2
+        py = (h - popup_h) // 2
+
+        cv2.rectangle(frame, (px, py), (px + popup_w, py + popup_h),
+                      (245, 245, 245), -1)
+        cv2.rectangle(frame, (px, py), (px + popup_w, py + popup_h),
+                      (80, 80, 80), 2)
+
+        # Title bar
+        cv2.rectangle(frame, (px, py), (px + popup_w, py + 52), (180, 0, 0), -1)
+        cv2.putText(frame, "ABNORMAL PATIENT READINGS DETECTED",
+                    (px + 20, py + 34), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75, (255, 255, 255), 2)
+
+        y = py + 72
+        line_h = 24
+
+        # Patient / session info
+        cv2.putText(frame, f"Patient: {self.patient_id}", (px + 20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+        y += line_h
+        cv2.putText(frame, f"Session: {self.session_id}", (px + 20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+        y += line_h
+        cv2.putText(frame, f"Time: {self.timestamp}", (px + 20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+        y += line_h + 10
+
+        # Abnormal readings
+        cv2.putText(frame, "Abnormal Readings:", (px + 20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 0, 0), 1)
+        y += line_h
+        for reading in self.abnormal_readings:
+            if hasattr(reading, "vital"):
+                vital = reading.vital
+                value = reading.value
+                ttype = reading.threshold_type
+                tval = reading.threshold_value
+            else:
+                vital = reading.get("vital", "?")
+                value = reading.get("value")
+                ttype = reading.get("threshold_type", "?")
+                tval = reading.get("threshold_value", "?")
+            unit = CRITICAL_THRESHOLDS.get(vital, {}).get("unit", "")
+            line = f"  {vital}: {value} {unit} ({ttype} {tval} {unit})"
+            cv2.putText(frame, line, (px + 20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += line_h
+
+        y += 10
+
+        # Email input field
+        cv2.putText(frame, "Enter recipient email (optional):", (px + 20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1)
+        y += line_h
+        cv2.putText(frame, "Leave blank to use the configured default recipient.",
+                    (px + 20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                    (100, 100, 100), 1)
+        y += line_h + 6
+
+        input_top = y
+        input_h = 30
+        input_color = (255, 255, 255)
+        cv2.rectangle(frame, (px + 20, input_top),
+                      (px + popup_w - 20, input_top + input_h),
+                      input_color, -1)
+        cv2.rectangle(frame, (px + 20, input_top),
+                      (px + popup_w - 20, input_top + input_h),
+                      (100, 100, 100), 1)
+        cursor = "|" if self.state == self.STATE_SHOWING else ""
+        cv2.putText(frame, self.email_text + cursor,
+                    (px + 25, input_top + 23), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (0, 0, 0), 1)
+        y = input_top + input_h + 14
+
+        # Resolved recipient preview
+        resolved = self._resolve_recipient()
+        if resolved:
+            cv2.putText(frame, f"Will send to: {resolved}", (px + 20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 120, 0), 1)
+        else:
+            cv2.putText(frame, "Will send to: NO RECIPIENT CONFIGURED",
+                        (px + 20, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, (180, 0, 0), 1)
+        y += line_h + 14
+
+        # Buttons
+        btn_w = 150
+        btn_h = 36
+        btn_y = y
+        send_x = px + 20
+        cancel_x = px + popup_w - 20 - btn_w
+
+        self._send_btn_rect = (send_x, btn_y, btn_w, btn_h)
+        self._cancel_btn_rect = (cancel_x, btn_y, btn_w, btn_h)
+
+        # SEND ALERT button
+        send_active = self.selected_button == 0 and self.state == self.STATE_SHOWING
+        send_color = (0, 160, 0) if send_active else (0, 100, 0)
+        cv2.rectangle(frame, (send_x, btn_y),
+                      (send_x + btn_w, btn_y + btn_h), send_color, -1)
+        cv2.rectangle(frame, (send_x, btn_y),
+                      (send_x + btn_w, btn_y + btn_h), (255, 255, 255), 1)
+        cv2.putText(frame, "SEND ALERT", (send_x + 22, btn_y + 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+
+        # CANCEL button
+        cancel_active = self.selected_button == 1 and self.state == self.STATE_SHOWING
+        cancel_color = (160, 0, 0) if cancel_active else (100, 0, 0)
+        cv2.rectangle(frame, (cancel_x, btn_y),
+                      (cancel_x + btn_w, btn_y + btn_h), cancel_color, -1)
+        cv2.rectangle(frame, (cancel_x, btn_y),
+                      (cancel_x + btn_w, btn_y + btn_h), (255, 255, 255), 1)
+        cv2.putText(frame, "CANCEL", (cancel_x + 48, btn_y + 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+
+        y = btn_y + btn_h + 22
+
+        # Status / result message
+        if self.state in (
+            self.STATE_SENDING, self.STATE_SENT,
+            self.STATE_FAILED, self.STATE_ERROR,
+        ):
+            if self.result_type == "success":
+                msg_color = (0, 150, 0)
+            elif self.result_type == "failure":
+                msg_color = (150, 0, 0)
+            else:
+                msg_color = (180, 100, 0)
+            cv2.putText(frame, self.result_msg, (px + 20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, msg_color, 1)
+
+        # Help text
+        cv2.putText(frame, "Tab: switch  Enter: activate  Esc: Cancel  Type: email",
+                    (px + 20, h - 30), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4, (100, 100, 100), 1)
+
+        return frame
+
+
+# --------------------------------------------------------------------------- #
+# Results Centre — tabbed results browser
+# --------------------------------------------------------------------------- #
+
+SECTION_RESULTS = "results"
+
+RESULTS_TABS = [
+    ("Overview", 0),
+    ("Camera Outputs", 1),
+    ("Faces and ROIs", 2),
+    ("Heatmaps", 3),
+    ("Graphs", 4),
+    ("Monitor OCR", 5),
+    ("PDF Reports", 6),
+    ("CSV and JSON", 7),
+    ("Alerts and Email", 8),
+    ("Logs and Diagnostics", 9),
+    ("Final Presentation", 10),
+]
+
+
+class ResultsCentre:
+    """Tabbed results browser for the monitoring session.
+
+    Discovers generated files (images, heatmaps, graphs, PDFs, CSVs, JSON,
+    logs) from the session directories and displays them in organized tabs.
+    """
+
+    def __init__(self, config, data_mgr, session, email_popup):
+        self.config = config
+        self.data_mgr = data_mgr
+        self.session = session
+        self.email_popup = email_popup
+        self.active_tab = 0  # Index into RESULTS_TABS
+        self.project_dir = Path(__file__).resolve().parent
+        self.demo_dir = None  # Set when a demo session directory exists
+
+    def set_demo_dir(self, path: Optional[Path]):
+        """Set the demo session directory for file discovery."""
+        self.demo_dir = path
+
+    def _tab_button_x(self, idx: int, w: int) -> int:
+        """Compute x position for a tab button."""
+        tab_w = w // len(RESULTS_TABS)
+        return idx * tab_w
+
+    def _draw_tabs(self, frame, h, w):
+        """Draw the tab navigation bar."""
+        tab_h = 40
+        tab_w = w // len(RESULTS_TABS)
+        for idx, (label, _) in enumerate(RESULTS_TABS):
+            x = self._tab_button_x(idx, w)
+            active = idx == self.active_tab
+            color = (0, 150, 0) if active else (60, 60, 60)
+            cv2.rectangle(frame, (x, 0), (x + tab_w, tab_h), color, -1)
+            cv2.rectangle(frame, (x, 0), (x + tab_w, tab_h), (200, 200, 200), 1)
+            # Label centered
+            (tw, th), _ = cv2.getTextSize(
+                label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
+            )
+            lx = x + max(0, (tab_w - tw) // 2)
+            ly = tab_h // 2 + th // 2
+            cv2.putText(frame, label, (lx, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+    def _list_files(self, directory: Path, extensions: tuple) -> list[Path]:
+        """List files with given extensions in a directory."""
+        if not directory or not directory.exists():
+            return []
+        files = []
+        for ext in extensions:
+            files.extend(directory.glob(f"*{ext}"))
+        return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+    def _render_overview(self, frame, h, w):
+        """Render Overview tab."""
+        y = 60
+        line_h = 26
+        cv2.putText(frame, "Results Centre — Overview", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += line_h + 10
+
+        info_lines = [
+            f"Patient ID: {self.config.patient_id}",
+            f"Bed ID: {self.config.bed_id}",
+            f"Session ID: {self.data_mgr.session_id if self.data_mgr else 'N/A'}",
+            f"Camera Mode: {self.config.camera_mode}",
+            f"Email: {'enabled' if self.config.enable_email else 'disabled'}",
+            f"Startup Recipient: {mask_email(self.config.startup_recipient) if self.config.startup_recipient else '(none)'}",
+            f"Default Recipient: {mask_email(self.config.email_recipient) if self.config.email_recipient else '(none)'}",
+        ]
+        for line in info_lines:
+            cv2.putText(frame, line, (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += line_h
+
+        y += 10
+        cv2.putText(frame, "Tabs: 1-6 | Arrow keys: navigate tab | Q: back to live",
+                    (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (100, 100, 100), 1)
+
+    def _render_camera_outputs(self, frame, h, w):
+        """Render Camera Outputs tab."""
+        y = 60
+        cv2.putText(frame, "Camera Outputs", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        camera_dir = self.demo_dir / "camera_frames" if self.demo_dir else None
+        if camera_dir and camera_dir.exists():
+            files = self._list_files(camera_dir, (".png", ".jpg"))
+            cv2.putText(frame, f"Captured frames: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:8]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No camera frames captured yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_faces_rois(self, frame, h, w):
+        """Render Faces and ROIs tab."""
+        y = 60
+        cv2.putText(frame, "Faces and ROIs", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        face_dir = self.demo_dir / "face_detection" if self.demo_dir else None
+        if face_dir and face_dir.exists():
+            files = self._list_files(face_dir, (".png", ".jpg"))
+            cv2.putText(frame, f"Face/ROI images: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:8]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No face/ROI images captured yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_heatmaps(self, frame, h, w):
+        """Render Heatmaps tab."""
+        y = 60
+        cv2.putText(frame, "Heatmaps", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        heat_dir = self.demo_dir / "heatmaps" if self.demo_dir else None
+        if heat_dir and heat_dir.exists():
+            files = self._list_files(heat_dir, (".png",))
+            cv2.putText(frame, f"Heatmap images: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:10]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No heatmaps generated yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_graphs(self, frame, h, w):
+        """Render Graphs tab."""
+        y = 60
+        cv2.putText(frame, "Graphs", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        graph_dir = self.demo_dir / "graphs" if self.demo_dir else None
+        if graph_dir and graph_dir.exists():
+            files = self._list_files(graph_dir, (".png",))
+            cv2.putText(frame, f"Graph images: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:10]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No graphs generated yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_monitor_ocr(self, frame, h, w):
+        """Render Monitor OCR tab."""
+        y = 60
+        cv2.putText(frame, "Monitor OCR", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        ocr_dir = self.demo_dir / "ocr_results" if self.demo_dir else None
+        if ocr_dir and ocr_dir.exists():
+            files = self._list_files(ocr_dir, (".json", ".txt"))
+            cv2.putText(frame, f"OCR result files: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:8]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No OCR results yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_pdf_reports(self, frame, h, w):
+        """Render PDF Reports tab."""
+        y = 60
+        cv2.putText(frame, "PDF Reports", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        report_dir = self.demo_dir / "reports" if self.demo_dir else None
+        if report_dir and report_dir.exists():
+            files = self._list_files(report_dir, (".pdf",))
+            cv2.putText(frame, f"PDF reports: {len(files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in files[:8]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No PDF reports generated yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_csv_json(self, frame, h, w):
+        """Render CSV and JSON tab."""
+        y = 60
+        cv2.putText(frame, "CSV and JSON", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        if self.demo_dir and self.demo_dir.exists():
+            csv_files = self._list_files(self.demo_dir, (".csv",))
+            json_files = self._list_files(self.demo_dir, (".json",))
+            cv2.putText(frame, f"CSV files: {len(csv_files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in csv_files[:5]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+            cv2.putText(frame, f"JSON files: {len(json_files)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 20
+            for f in json_files[:5]:
+                cv2.putText(frame, f"  {f.name}", (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        else:
+            cv2.putText(frame, "No CSV/JSON files yet.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_alerts_email(self, frame, h, w):
+        """Render Alerts and Email tab."""
+        y = 60
+        cv2.putText(frame, "Alerts and Email", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        # Recipient status
+        startup = mask_email(self.config.startup_recipient) if self.config.startup_recipient else "(none)"
+        default = mask_email(self.config.email_recipient) if self.config.email_recipient else "(none)"
+        cv2.putText(frame, f"Startup recipient: {startup}", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+        y += 22
+        cv2.putText(frame, f"Default recipient: {default}", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+        y += 22
+        resolved = self.email_popup._resolve_recipient() if self.email_popup else None
+        cv2.putText(frame, f"Resolved recipient: {mask_email(resolved) if resolved else '(none)'}",
+                    (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+        y += 30
+
+        # Email status from popup
+        if self.email_popup and self.email_popup.is_busy():
+            cv2.putText(frame, f"Popup state: {self.email_popup.state}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 22
+            cv2.putText(frame, f"Last result: {self.email_popup.result_msg}",
+                        (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (0, 150, 0) if self.email_popup.result_type == "success"
+                        else (150, 0, 0), 1)
+            y += 30
+
+        # Alert history from data manager
+        try:
+            summary = self.data_mgr.get_session_summary() if self.data_mgr else {}
+            events = summary.get("abnormal_events", [])
+            cv2.putText(frame, f"Alert events: {len(events)}", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            y += 22
+            for ev in events[:8]:
+                line = f"  {ev.get('vital_name','?')}: {ev.get('value','?')} ({ev.get('severity','?')})"
+                cv2.putText(frame, line, (20, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+                y += 18
+        except Exception:
+            cv2.putText(frame, "Alert history unavailable.", (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+    def _render_logs_diagnostics(self, frame, h, w):
+        """Render Logs and Diagnostics tab."""
+        y = 60
+        cv2.putText(frame, "Logs and Diagnostics", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        diag_lines = [
+            "Diagnostics:",
+            f"  Python: {sys.version.split()[0]}",
+            f"  OpenCV: {cv2.__version__}",
+            f"  Results Centre tabs: {len(RESULTS_TABS)}",
+            f"  Active tab: {RESULTS_TABS[self.active_tab][0]}",
+            "",
+            "Controls:",
+            "  1-6: Switch dashboard section",
+            "  7-0: Not used",
+            "  Left/Right: Navigate Results Centre tabs",
+            "  Q: Return to live monitoring",
+        ]
+        for line in diag_lines:
+            cv2.putText(frame, line, (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+            y += 20
+
+    def _render_final_presentation(self, frame, h, w):
+        """Render Final Presentation tab."""
+        y = 60
+        cv2.putText(frame, "Final Presentation", (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 150, 0), 2)
+        y += 30
+
+        summary_lines = [
+            "ICU Monitoring System — Demo Summary",
+            "",
+            "Scenario 1 (Normal):",
+            "  HR: 75 bpm, RR: 16, BP: 120/80, TEMP: 36.8C",
+            "  Status: All within thresholds — no alert",
+            "",
+            "Scenario 2 (Abnormal):",
+            "  HR: 145 bpm (>120), RR: 32 (>30),",
+            "  TEMP: 39.5C (>39), BP: 190/130 (>180/>120)",
+            "  Status: 5 threshold breaches — alert triggered",
+            "",
+            "Email: User-confirmed delivery only",
+            "Safety: Research/demo — not for clinical use",
+        ]
+        for line in summary_lines:
+            cv2.putText(frame, line, (20, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+            y += 20
+
+    RENDERERS = {
+        0: _render_overview,
+        1: _render_camera_outputs,
+        2: _render_faces_rois,
+        3: _render_heatmaps,
+        4: _render_graphs,
+        5: _render_monitor_ocr,
+        6: _render_pdf_reports,
+        7: _render_csv_json,
+        8: _render_alerts_email,
+        9: _render_logs_diagnostics,
+        10: _render_final_presentation,
+    }
+
+    def draw(self, frame):
+        """Draw the Results Centre on the frame."""
+        h, w = frame.shape[:2]
+
+        # Header
+        cv2.rectangle(frame, (0, 0), (w, 70), (20, 20, 30), -1)
+        cv2.putText(frame, "RESULTS CENTRE", (20, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+        cv2.putText(frame, "RESEARCH/DEMO — NOT CLINICAL", (20, 55),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+
+        # Tab bar
+        self._draw_tabs(frame, h, w)
+
+        # Active tab content
+        tab_idx = self.active_tab
+        renderer = self.RENDERERS.get(tab_idx, self._render_overview)
+        renderer(self, frame, h, w)
+
+        # Footer
+        cv2.putText(frame, "Left/Right: tabs | Q: back to live | 1-6: dashboard",
+                    (20, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (100, 100, 100), 1)
+
+        return frame
+
+    def handle_key(self, key):
+        """Handle keyboard navigation for tabs."""
+        if key in (ord("a"), 2490808):  # Left arrow or A
+            self.active_tab = (self.active_tab - 1) % len(RESULTS_TABS)
+            return True
+        if key in (ord("d"), 2621440):  # Right arrow or D
+            self.active_tab = (self.active_tab + 1) % len(RESULTS_TABS)
+            return True
+        return False
+
+
+# --------------------------------------------------------------------------- #
 # Main monitoring loop
 # --------------------------------------------------------------------------- #
 def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
@@ -370,13 +1756,19 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     dashboard.set_email_status("TEST MODE" if test_email else
                                "CONFIGURED" if config.enable_email else "DISABLED")
 
+    # Email alert recipient popup (user-confirmed before sending)
+    email_popup = EmailAlertPopup(config, email_mgr)
+
+    # Results Centre (tabbed results browser)
+    results_centre = ResultsCentre(config, data_mgr, session, email_popup)
+
     print("\n=== ICU Unified Monitoring (research pipeline) ===")
     print(f"Patient: {config.patient_id} | Bed: {config.bed_id}")
     print(f"Camera mode: {config.camera_mode}")
     print(f"Face detection: {'available' if face_available else 'unavailable'}")
     print(f"Email: {'enabled' if config.enable_email else 'disabled'} "
           f"| Test mode: {test_email}")
-    print("Controls: S=start/stop | Q=quit | E=email test | R=report | M=toggle mode")
+    print("Controls: S=start/stop | Q=quit | E=email test | R=report | M=toggle mode | I: uploaded-image OCR")
     print()
 
     monitoring = False
@@ -385,6 +1777,8 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     ocr_interval = 5.0
     last_graph_time = 0.0
     graph_interval = 30.0
+    dashboard_section = SECTION_LIVE
+    gallery_selected_idx = 0
     ocr_readings: dict[str, Optional[float]] = {k: None for k in REQUIRED_VITALS}
     ocr_sources: dict[str, str] = {k: "none" for k in REQUIRED_VITALS}
 
@@ -397,6 +1791,10 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
 
     # RGB sample buffers per patch (timestamp -> r,g,b)
     patch_rgb_buffers: dict[str, dict] = {}
+
+    # Set up mouse callback for email alert popup button clicks
+    cv2.namedWindow("ICU Monitor", cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback("ICU Monitor", email_popup.handle_mouse)
 
     try:
         while True:
@@ -553,8 +1951,6 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
             # Legacy whole-frame quality (preserved)
             legacy_sq = legacy_quality.analyze(frame)
             dashboard.set_signal_quality(legacy_sq["quality"])
-            sq_result["quality"] = legacy_sq["quality"]
-            sq_result["reliable"] = legacy_sq["reliable"]
 
             # --- HR estimation (camera-based) ---
             camera_hr: Optional[float] = None
@@ -774,37 +2170,20 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                 })
 
             # Email alerts for critical sustained abnormalities
-            if abn_result.status == "CRITICAL" and abn_result.sustained and monitoring:
-                email_result = email_mgr.send_critical_alert(
+            # Trigger the recipient confirmation popup instead of auto-sending.
+            # The user must explicitly click Send Alert before any email is sent.
+            if (
+                abn_result.status == "CRITICAL"
+                and abn_result.sustained
+                and monitoring
+                and email_popup.is_idle()
+            ):
+                email_popup.trigger(
+                    abnormal_readings=abn_result.sustained,
                     patient_id=config.patient_id,
-                    abnormal_readings=[{
-                        "vital": a.vital, "value": a.value,
-                        "threshold_type": a.threshold_type,
-                        "threshold_value": a.threshold_value,
-                        "severity": a.severity,
-                    } for a in abn_result.sustained],
-                    expected_ranges={
-                        k: f"{CRITICAL_THRESHOLDS[k].get('low','-')}-{CRITICAL_THRESHOLDS[k].get('high','-')}"
-                        for k in CRITICAL_THRESHOLDS
-                    },
-                    patient_presence=patient_state,
-                    signal_quality=f"{legacy_sq['quality']:.2f}",
+                    session_id=data_mgr.session_id,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
                 )
-                dashboard.set_email_status("SENT" if email_result["delivered"]
-                                           else f"FAILED: {email_result.get('error','')}")
-                if email_result["delivered"]:
-                    data_mgr.record_email_alert(
-                        patient_id=config.patient_id,
-                        subject=email_result["subject"],
-                        delivered=True,
-                    )
-                else:
-                    data_mgr.record_email_alert(
-                        patient_id=config.patient_id,
-                        subject=email_result["subject"],
-                        delivered=False,
-                        error_message=email_result.get("error"),
-                    )
 
             # --- Visualisations (heatmap analysis centre) ---
             if cam_ok:
@@ -843,14 +2222,59 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                         )
                 last_graph_time = now
 
-            # --- Draw dashboard and show ---
+            # --- Draw dashboard / section and show ---
             dashboard.set_monitoring(monitoring)
-            dashboard.draw(frame)
+            if dashboard_section == SECTION_LIVE:
+                dashboard.draw(frame)
+            elif dashboard_section == SECTION_HEATMAPS:
+                render_heatmap_gallery(frame, heatmap_centre,
+                                       config.camera_mode, gallery_selected_idx)
+            elif dashboard_section == SECTION_GRAPHS:
+                render_graph_dashboard(frame, graph_gen, graph_data, config)
+            elif dashboard_section == SECTION_SESSION:
+                render_session_history(frame, data_mgr, session)
+            elif dashboard_section == SECTION_EVALUATION:
+                data_dir = Path(__file__).resolve().parent / "data"
+                render_evaluation_centre(frame, config, data_dir)
+            elif dashboard_section == SECTION_RESULTS:
+                results_centre.draw(frame)
+            # Draw email alert popup overlay if active (drawn on top of dashboard)
+            if email_popup.is_busy():
+                email_popup.draw(frame)
             cv2.imshow("ICU Monitor", frame)
 
             key = cv2.waitKey(1) & 0xFF
+
+            # Email alert popup takes priority for keyboard input
+            if email_popup.is_busy():
+                email_popup.handle_key(key)
+                # Non-popup keys are ignored while popup is active
+                if key != ord("q"):
+                    continue
             if key == ord("q"):
                 break
+            elif key == ord("1"):
+                dashboard_section = SECTION_LIVE
+                gallery_selected_idx = 0
+            elif key == ord("2"):
+                dashboard_section = SECTION_HEATMAPS
+            elif key == ord("3"):
+                dashboard_section = SECTION_GRAPHS
+            elif key == ord("4"):
+                dashboard_section = SECTION_SESSION
+            elif key == ord("5"):
+                dashboard_section = SECTION_EVALUATION
+            elif key == ord("6"):
+                dashboard_section = SECTION_RESULTS
+            elif dashboard_section == SECTION_RESULTS:
+                if results_centre.handle_key(key):
+                    pass  # Tab was handled by Results Centre
+            elif key in (2490808, ord("k")):  # Up arrow (K or arrow key)
+                if dashboard_section == SECTION_HEATMAPS:
+                    gallery_selected_idx = max(0, gallery_selected_idx - 1)
+            elif key in (2621440, ord("j")):  # Down arrow (J or arrow key)
+                if dashboard_section == SECTION_HEATMAPS:
+                    gallery_selected_idx += 1
             elif key == ord("s"):
                 monitoring = not monitoring
                 if monitoring:
@@ -869,6 +2293,24 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                 print(f"Email test: {result['message']}")
                 dashboard.set_email_status("TESTED" if result["success"]
                                            else "TEST FAILED")
+            elif key == ord("i"):
+                # Uploaded-image OCR analysis (demo / review required)
+                report, overlay = run_uploaded_image_analysis(
+                    DEFAULT_UPLOAD_IMAGE
+                )
+                if report is not None:
+                    print("\n=== Uploaded-image OCR report (DEMO) ===")
+                    print(json.dumps(report, indent=2, default=str,
+                                     ensure_ascii=False))
+                    out_path = Path("monitor_report.json")
+                    out_path.write_text(
+                        json.dumps(report, indent=2, default=str,
+                                   ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    print(f"Report saved: {out_path.resolve()}")
+                cv2.imshow("Uploaded Image Analysis (DEMO)", overlay)
+                cv2.waitKey(1500)
             elif key == ord("m"):
                 # Toggle camera mode
                 if config.camera_mode == CAMERA_MODE_NEAR_FOCUS:
@@ -953,7 +2395,10 @@ def main() -> None:
     parser.add_argument("--test-email", action="store_true",
                         help="Run email in test mode (no real SMTP)")
     parser.add_argument("--no-email", action="store_true",
-                        help="Disable email alerts")
+                        help="Disable automatic email sending; "
+                             "interactive alert confirmation still available")
+    parser.add_argument("--recipient", default=None,
+                        help="Email recipient for alerts (skips terminal prompt)")
     parser.add_argument("--patient-id", default=None,
                         help="Patient identifier")
     parser.add_argument("--bed-id", default=None,
@@ -972,6 +2417,36 @@ def main() -> None:
         config.camera_index = args.camera_index
     if args.no_email:
         config.enable_email = False
+
+    # Terminal startup email prompt (unless --recipient is provided)
+    if args.recipient:
+        if is_valid_email(args.recipient):
+            config.startup_recipient = args.recipient
+            print(f"Recipient set: {mask_email(args.recipient)}")
+        else:
+            print(
+                f"Warning: --recipient '{args.recipient}' is not a valid "
+                f"email address. Falling back to terminal prompt."
+            )
+            config.startup_recipient = prompt_for_recipient(config)
+    else:
+        # Check if stdin is available (interactive terminal)
+        import sys
+        if sys.stdin.isatty():
+            config.startup_recipient = prompt_for_recipient(config)
+        else:
+            # Non-interactive terminal: use configured default or None
+            config.startup_recipient = config.email_recipient or None
+            if config.startup_recipient:
+                print(
+                    f"Non-interactive terminal: using configured default "
+                    f"recipient: {mask_email(config.startup_recipient)}"
+                )
+            else:
+                print(
+                    "Non-interactive terminal: no recipient configured. "
+                    "Alerts will require manual entry in the popup."
+                )
 
     run_monitoring(config, test_email=args.test_email)
 

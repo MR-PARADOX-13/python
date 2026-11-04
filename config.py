@@ -128,6 +128,7 @@ class AppConfig:
     camera_height: int = CAMERA_HEIGHT
     camera_fps: int = CAMERA_FPS
     camera_mode: str = DEFAULT_CAMERA_MODE
+    startup_recipient: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "AppConfig":
