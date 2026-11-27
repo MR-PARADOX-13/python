@@ -247,7 +247,7 @@ from patient_data_manager import PatientDataManager
 from camera_acquisition import CameraAcquisition
 from face_detector import FaceDetector
 from roi_extractor import ROIDefector
-from signal_processor import process_chrom, process_pos
+from signal_processor import process_chrom, process_pos, process_dis
 from signal_quality import SignalQualityAnalyzer as PatchSignalQualityAnalyzer
 from hr_estimator import HREstimator, HRMeasurement
 from rr_estimator import REstimator, RRMeasurement
@@ -255,6 +255,8 @@ from quality_manager import QualityManager, Measurement, MeasurementStatus
 from visualisation import VisualisationModule
 from session_monitor import SessionMonitor
 from heatmap_centre import HeatmapAnalysisCentre
+from motion_extractor import MotionExtractor
+from multi_scale_patcher import MultiScalePatcher
 # --------------------------------------------------------------------------- #
 # OCR helper (preserved from original)
 # --------------------------------------------------------------------------- #
@@ -2036,8 +2038,10 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
 
     tracker = PatientTracker(config)
     roi_extractor = ROIDefector()
+    ms_patcher = MultiScalePatcher()
+    motion_extractor = MotionExtractor(return_flow_field=True)
     patch_quality = PatchSignalQualityAnalyzer()
-    hr_estimator = HREstimator()
+    hr_estimator = HREstimator(preferred_algorithm="DIS")
     rr_estimator = REstimator()
     quality_mgr = QualityManager()
     viz = VisualisationModule()
@@ -2099,6 +2103,7 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
 
     # RGB sample buffers per patch (timestamp -> r,g,b)
     patch_rgb_buffers: dict[str, dict] = {}
+    frame_flow_history: list[float] = []  # motion magnitudes for 2σ rejection
 
     # Set up mouse callback for email alert popup button clicks
     cv2.namedWindow("ICU Monitor", cv2.WINDOW_NORMAL)
@@ -2187,6 +2192,12 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                 # allow re-notify if face reappears after absence window handled implicitly
                 pass
 
+            # --- Optical flow (whole-frame, feeds DIS and RR) ---
+            motion_result = motion_extractor.update(frame)
+            frame_flow = None
+            if motion_result.valid and motion_result.flow_field is not None:
+                frame_flow = motion_result.flow_field
+
             # --- ROI extraction ---
             roi_result = None
             patch_metrics: dict = {}
@@ -2211,8 +2222,19 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                                 }
                             patch_rgb_buffers[patch.patch_id]["timestamps"].append(ts)
                             patch_rgb_buffers[patch.patch_id]["rgb"].append([r, g, b])
+                            # Extract vertical flow for this patch (feeds DIS motion subtraction)
+                            patch_flow_v: Optional[float] = None
+                            if frame_flow is not None:
+                                px, py, pw, ph = patch.bbox
+                                fh_img, fw_img = frame.shape[:2]
+                                px = max(0, min(px, fw_img - 1))
+                                py = max(0, min(py, fh_img - 1))
+                                pw = max(1, min(pw, fw_img - px))
+                                ph = max(1, min(ph, fh_img - py))
+                                patch_flow_v = float(np.mean(frame_flow[py:py+ph, px:px+pw, 1]))
                             hr_estimator.add_sample(
                                 patch.patch_id, patch.region_type, ts, r, g, b,
+                                vertical_flow=patch_flow_v,
                             )
 
                 # Update heatmap centre per person
@@ -2255,20 +2277,29 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
 
                     patch_metrics.update(person_metrics)
 
-                    # Detect chest region from person bbox (upper body)
-                    det_for_face = next(
-                        (d for d in detections if d.get("track_id") == face.track_id),
-                        None,
-                    )
-                    if det_for_face:
-                        x, y, w2, h2 = det_for_face["bbox"]
-                        # Chest region: below the face, roughly 1-2 face heights down
-                        chest_x = x
-                        chest_y = y + h2
-                        chest_w = w2
-                        chest_h = int(h2 * 1.5)
+                    # Derive chest region from face bbox (HOG detections have no track_id)
+                    fx, fy, fw, fh = face.bbox
+                    img_h, img_w = frame.shape[:2]
+                    chest_x = max(0, fx - fw // 4)
+                    chest_y = fy + fh
+                    chest_w = min(fw + fw // 2, img_w - chest_x)
+                    chest_h = min(int(fh * 1.5), img_h - chest_y)
+                    if chest_w > 20 and chest_h > 20 and chest_y < img_h:
                         chest_bbox = (chest_x, chest_y, chest_w, chest_h)
                         chest_visible = True
+
+                    # Feed chest vertical motion to RR estimator
+                    chest_motion_v = 0.0
+                    if chest_visible and chest_bbox is not None and frame_flow is not None:
+                        cx, cy, cw, ch = chest_bbox
+                        fh_img, fw_img = frame.shape[:2]
+                        cx = max(0, min(cx, fw_img - 1))
+                        cy = max(0, min(cy, fh_img - 1))
+                        cw = max(1, min(cw, fw_img - cx))
+                        ch = max(1, min(ch, fh_img - cy))
+                        chest_motion_v = float(np.mean(frame_flow[cy:cy+ch, cx:cx+cw, 1]))
+                    if monitoring and chest_visible:
+                        rr_estimator.add_motion_sample("chest", ts, chest_motion_v)
 
                     heatmap_centre.update_person(
                         person_id=face.track_id,
@@ -2277,7 +2308,7 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                         patch_metrics=person_metrics,
                         chest_bbox=chest_bbox,
                         chest_visible=chest_visible,
-                        respiratory_motion=0.0,
+                        respiratory_motion=chest_motion_v,
                         ocr_boxes=[],
                         selected_patch_ids=set(p.patch_id for p in person_patches),
                         timestamp=ts,

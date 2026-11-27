@@ -11,7 +11,7 @@ from typing import Optional
 
 import numpy as np
 
-from signal_processor import process_chrom, process_pos, PPGResult
+from signal_processor import process_chrom, process_pos, process_dis, process_adaptive_hr, PPGResult
 from signal_quality import PatchQualityMetrics
 
 
@@ -42,17 +42,20 @@ class HREstimator:
     def __init__(
         self,
         min_samples: int = 300,
-        low_hz: float = 0.7,
+        low_hz: float = 0.4,
         high_hz: float = 3.0,
         min_patch_quality: float = 0.3,
         min_snr: float = 0.05,
+        preferred_algorithm: str = "DIS",
     ):
         self.min_samples = min_samples
         self.low_hz = low_hz
         self.high_hz = high_hz
         self.min_patch_quality = min_patch_quality
         self.min_snr = min_snr
+        self.preferred_algorithm = preferred_algorithm  # "DIS", "CHROM", or "POS"
         self._patch_buffers: dict[str, dict] = {}
+        self._patch_motion: dict[str, list[float]] = {}  # patch_id -> vertical flow
 
     def add_sample(
         self,
@@ -62,8 +65,9 @@ class HREstimator:
         r: float,
         g: float,
         b: float,
+        vertical_flow: Optional[float] = None,
     ) -> None:
-        """Add an RGB sample for a patch."""
+        """Add an RGB sample (and optional optical-flow) for a patch."""
         if patch_id not in self._patch_buffers:
             self._patch_buffers[patch_id] = {
                 "region_type": region_type,
@@ -73,32 +77,51 @@ class HREstimator:
         buf = self._patch_buffers[patch_id]
         buf["timestamps"].append(timestamp)
         buf["rgb"].append([r, g, b])
+        if vertical_flow is not None:
+            if patch_id not in self._patch_motion:
+                self._patch_motion[patch_id] = []
+            self._patch_motion[patch_id].append(vertical_flow)
 
     def _process_patch(
         self,
         patch_id: str,
-    ) -> tuple[Optional[PPGResult], Optional[PPGResult]]:
-        """Run CHROM and POS on a patch buffer."""
+    ) -> tuple[Optional[PPGResult], Optional[PPGResult], Optional[PPGResult]]:
+        """Run DIS, CHROM, and POS on a patch buffer.
+
+        Returns (dis_result, chrom_result, pos_result).
+        DIS is the preferred algorithm; CHROM/POS are fallback benchmarks.
+        """
         buf = self._patch_buffers.get(patch_id)
         if buf is None or len(buf["timestamps"]) < self.min_samples:
-            return None, None
+            return None, None, None
 
         timestamps = np.array(buf["timestamps"], dtype=float)
         rgb = np.array(buf["rgb"], dtype=float)
 
+        # Optical flow for DIS motion subtraction (may be absent)
+        motion_buf = self._patch_motion.get(patch_id)
+        flow_v = np.array(motion_buf, dtype=float) if motion_buf else None
+
+        dis_result = process_dis(
+            timestamps, rgb,
+            optical_flow_v=flow_v,
+            min_samples=self.min_samples,
+            low_hz=self.low_hz,
+            high_hz=self.high_hz,
+        )
         chrom_result = process_chrom(
             timestamps, rgb,
             min_samples=self.min_samples,
-            low_hz=self.low_hz,
+            low_hz=max(0.7, self.low_hz),
             high_hz=self.high_hz,
         )
         pos_result = process_pos(
             timestamps, rgb,
             min_samples=self.min_samples,
-            low_hz=self.low_hz,
+            low_hz=max(0.7, self.low_hz),
             high_hz=self.high_hz,
         )
-        return chrom_result, pos_result
+        return dis_result, chrom_result, pos_result
 
     def estimate(
         self,
@@ -125,8 +148,8 @@ class HREstimator:
         valid = False
         selected_count = 0
 
-        # Collect valid patch results
-        patch_results: list[tuple[str, PPGResult, PPGResult, float]] = []
+        # Collect valid patch results (DIS preferred, CHROM/POS as fallback)
+        patch_results: list[tuple[str, PPGResult, PPGResult, PPGResult, float]] = []
         for patch_id, buf in self._patch_buffers.items():
             if len(buf["timestamps"]) < self.min_samples:
                 continue
@@ -138,15 +161,20 @@ class HREstimator:
             if metrics.snr < self.min_snr:
                 continue
 
-            chrom_result, pos_result = self._process_patch(patch_id)
-            if chrom_result is None or pos_result is None:
+            dis_result, chrom_result, pos_result = self._process_patch(patch_id)
+            if dis_result is None and chrom_result is None:
                 continue
 
-            if not chrom_result.valid and not pos_result.valid:
+            any_valid = (
+                (dis_result is not None and dis_result.valid)
+                or (chrom_result is not None and chrom_result.valid)
+                or (pos_result is not None and pos_result.valid)
+            )
+            if not any_valid:
                 continue
 
             selected_count += 1
-            patch_results.append((patch_id, chrom_result, pos_result, metrics.overall_quality))
+            patch_results.append((patch_id, dis_result, chrom_result, pos_result, metrics.overall_quality))
 
         if selected_count == 0:
             if not self._patch_buffers:
@@ -165,22 +193,41 @@ class HREstimator:
                 rejection_reason=rejection_reason,
             )
 
-        # Quality-weighted aggregation: weight each algorithm result by patch quality
-        chrom_values: list[tuple[float, float]] = []  # (bpm, weight)
+        # Quality-weighted aggregation: DIS preferred, CHROM/POS as fallback
+        dis_values: list[tuple[float, float]] = []
+        chrom_values: list[tuple[float, float]] = []
         pos_values: list[tuple[float, float]] = []
+        dis_snrs: list[float] = []
         chrom_snrs: list[float] = []
         pos_snrs: list[float] = []
 
-        for patch_id, chrom_result, pos_result, weight in patch_results:
-            if chrom_result.valid and chrom_result.bpm is not None:
+        for patch_id, dis_result, chrom_result, pos_result, weight in patch_results:
+            if dis_result is not None and dis_result.valid and dis_result.bpm is not None:
+                dis_values.append((dis_result.bpm, weight))
+                dis_snrs.append(dis_result.snr)
+            if chrom_result is not None and chrom_result.valid and chrom_result.bpm is not None:
                 chrom_values.append((chrom_result.bpm, weight))
                 chrom_snrs.append(chrom_result.snr)
-            if pos_result.valid and pos_result.bpm is not None:
+            if pos_result is not None and pos_result.valid and pos_result.bpm is not None:
                 pos_values.append((pos_result.bpm, weight))
                 pos_snrs.append(pos_result.snr)
 
-        # Choose the algorithm with more valid results (prefer CHROM as baseline)
-        if len(chrom_values) >= len(pos_values) and chrom_values:
+        # DIS > CHROM > POS priority
+        if dis_values:
+            bpm, confidence, snr, freq = self._aggregate(dis_values, dis_snrs)
+            algorithm = "DIS"
+            # Adaptive second-pass refinement
+            if bpm is not None:
+                for patch_id, dis_result, _, _, _ in patch_results:
+                    if dis_result and dis_result.valid and dis_result.pulse_signal is not None:
+                        refined, refined_snr = process_adaptive_hr(
+                            dis_result.pulse_signal, dis_result.fs or 30.0, bpm,
+                        )
+                        if refined is not None and refined_snr > snr:
+                            bpm = refined
+                            snr = refined_snr
+                        break
+        elif len(chrom_values) >= len(pos_values) and chrom_values:
             bpm, confidence, snr, freq = self._aggregate(chrom_values, chrom_snrs)
             algorithm = "CHROM"
         elif pos_values:
@@ -263,7 +310,9 @@ class HREstimator:
     def reset_patch(self, patch_id: str) -> None:
         """Reset the buffer for a specific patch."""
         self._patch_buffers.pop(patch_id, None)
+        self._patch_motion.pop(patch_id, None)
 
     def reset(self) -> None:
         """Clear all patch buffers."""
         self._patch_buffers.clear()
+        self._patch_motion.clear()
