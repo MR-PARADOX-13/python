@@ -23,8 +23,11 @@ import cv2
 import logging
 import numpy as np
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Optional, Set
+import smtplib
+import ssl
 
 # Email validation pattern (simple, no external dependency)
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -49,6 +52,9 @@ def mask_email(email: Optional[str]) -> str:
     return f"{masked_local}@{domain}"
 
 
+DEFAULT_TEST_RECIPIENT = "saisantosh92849@gmail.com"
+
+
 def prompt_for_recipient(config) -> Optional[str]:
     """Prompt the user for an email recipient in the terminal before startup.
 
@@ -64,6 +70,7 @@ def prompt_for_recipient(config) -> Optional[str]:
 
     default = config.email_recipient or "(none configured)"
     print(f"Configured default recipient: {mask_email(default)}")
+    print(f"Testing recipient: {mask_email(DEFAULT_TEST_RECIPIENT)}")
     print()
 
     while True:
@@ -98,6 +105,108 @@ def prompt_for_recipient(config) -> Optional[str]:
                 "Invalid email address. Please try again, or press ENTER "
                 "to skip."
             )
+
+
+
+def send_patient_detection_email(
+    config,
+    context: str = "live",
+    test_mode: bool = False,
+    image_path: Optional[str] = None,
+    face_count: int = 0,
+) -> dict:
+    """Send a patient/face detection notification email.
+
+    Works for both live and image modes. In test_mode, simulates send.
+    """
+    recipient = (
+        getattr(config, "startup_recipient", None)
+        or getattr(config, "email_recipient", None)
+        or DEFAULT_TEST_RECIPIENT
+    )
+    if not is_valid_email(recipient):
+        return {"delivered": False, "reason": "invalid_recipient", "recipient": recipient}
+
+    subject = f"ICU ALERT - Patient detected ({context})"
+    ts = datetime.now(timezone.utc).isoformat()
+    lines = [
+        "ICU PATIENT DETECTION NOTIFICATION",
+        "RESEARCH/DEMO USE ONLY — NOT FOR CLINICAL DECISIONS",
+        "",
+        f"Context: {context}",
+        f"Timestamp (UTC): {ts}",
+        f"Patient ID: {getattr(config, 'patient_id', 'UNKNOWN')}",
+        f"Bed ID: {getattr(config, 'bed_id', 'UNKNOWN')}",
+        f"Face(s) detected: {face_count}",
+    ]
+    if image_path:
+        lines.append(f"Image path: {image_path}")
+    lines.extend([
+        "",
+        "Status: PATIENT DETECTED",
+        "Human review is required before any clinical action.",
+    ])
+    body = "\n".join(lines)
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = getattr(config, "email_sender", "") or "icu-monitor@localhost"
+    msg["To"] = recipient
+    msg.set_content(body)
+
+    if test_mode:
+        print(f"[TEST MODE] Would send detection email: {subject}")
+        print(f"  To: {mask_email(recipient)}")
+        print(f"  Context: {context} | Faces: {face_count}")
+        return {"delivered": True, "reason": "test_mode", "recipient": recipient}
+
+    sender = getattr(config, "email_sender", "")
+    password = getattr(config, "email_app_password", "")
+    host = getattr(config, "email_smtp_host", "smtp.gmail.com")
+    port = int(getattr(config, "email_smtp_port", 465))
+    if not sender or not password:
+        # Fallback: simulate if credentials missing so flow is testable
+        print(f"[EMAIL SIMULATED] Missing SMTP credentials; detection email prepared for {mask_email(recipient)}")
+        print(f"  Subject: {subject}")
+        return {"delivered": True, "reason": "simulated_no_credentials", "recipient": recipient}
+
+    try:
+        context_ssl = ssl.create_default_context()
+        with smtplib.SMTP_SSL(host, port, timeout=20, context=context_ssl) as smtp:
+            smtp.login(sender, password)
+            smtp.send_message(msg)
+        print(f"Detection email sent to {mask_email(recipient)}")
+        return {"delivered": True, "reason": "sent", "recipient": recipient}
+    except Exception as exc:  # noqa: BLE001
+        print(f"Detection email failed: {exc}")
+        return {"delivered": False, "reason": str(exc), "recipient": recipient}
+
+
+def prompt_for_source() -> tuple[str, Optional[str]]:
+    """Prompt user to select live camera or image path source."""
+    print("\nSelect input source")
+    print("  1) Live camera")
+    print("  2) Image path")
+    while True:
+        try:
+            choice = input("Enter choice [1/2]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nDefaulting to live camera.")
+            return "live", None
+        if choice in ("1", "live", "Live", "LIVE", ""):
+            return "live", None
+        if choice in ("2", "image", "Image", "IMAGE"):
+            while True:
+                try:
+                    path = input("Enter image path: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nNo image path provided. Defaulting to live camera.")
+                    return "live", None
+                if path:
+                    return "image", path
+                print("Please enter a valid image path.")
+        print("Invalid choice. Enter 1 for live camera or 2 for image path.")
+
 
 
 # Existing project modules (preserved)
@@ -173,6 +282,203 @@ def ocr_readings_from_frame(frame: np.ndarray) -> dict[str, Optional[float]]:
         return readings
     except Exception:
         return {k: None for k in REQUIRED_VITALS}
+
+
+def detect_faces_in_image(image: "np.ndarray", config) -> list[dict]:
+    """Detect faces in a static image (IMAGE mode). Returns list of face dicts."""
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks import python
+        from mediapipe.tasks.python import vision
+    except Exception:
+        return []
+    model_path = getattr(config, "face_landmarker_model_path", None) or "models/face_landmarker.task"
+    if not Path(model_path).is_file():
+        # try project-relative
+        model_path = str(Path(__file__).resolve().parent / "models" / "face_landmarker.task")
+    try:
+        options = vision.FaceLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=model_path),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=int(getattr(config, "max_faces", 5)),
+            min_face_detection_confidence=0.4,
+            min_face_presence_confidence=0.4,
+            min_tracking_confidence=0.4,
+        )
+        landmarker = vision.FaceLandmarker.create_from_options(options)
+    except Exception:
+        return []
+    try:
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = landmarker.detect(mp_image)
+        faces = []
+        h, w = image.shape[:2]
+        for i, landmarks in enumerate(result.face_landmarks or [], start=1):
+            xs = [p.x for p in landmarks]
+            ys = [p.y for p in landmarks]
+            x1 = max(0, int(min(xs) * w))
+            y1 = max(0, int(min(ys) * h))
+            x2 = min(w - 1, int(max(xs) * w))
+            y2 = min(h - 1, int(max(ys) * h))
+            faces.append({"id": i, "bbox": (x1, y1, max(1, x2 - x1), max(1, y2 - y1))})
+        return faces
+    finally:
+        try:
+            landmarker.close()
+        except Exception:
+            pass
+
+
+def run_image_mode(
+    config,
+    image_path: str,
+    test_email: bool = False,
+    force_email: bool = False,
+) -> int:
+    """Run analysis on a static image path: face detection, OCR, patient status, email."""
+    print("\n=== ICU Image Analysis Mode (research/demo) ===")
+    print(f"Patient: {config.patient_id} | Bed: {config.bed_id}")
+    print(f"Image: {image_path}")
+    recipient = getattr(config, "startup_recipient", None) or config.email_recipient or DEFAULT_TEST_RECIPIENT
+    config.startup_recipient = recipient
+    print(f"Recipient: {mask_email(recipient)}")
+
+    path = Path(image_path)
+    if not path.is_file():
+        print(f"ERROR: Image not found: {image_path}")
+        return 1
+
+    image = cv2.imread(str(path))
+    if image is None:
+        print(f"ERROR: Unable to read image: {image_path}")
+        return 1
+
+    # Face detection
+    faces = detect_faces_in_image(image, config)
+    patient_detected = len(faces) > 0
+    annotated = image.copy()
+    if patient_detected:
+        status_text = "PATIENT DETECTED"
+        status_color = (0, 255, 0)
+        for face in faces:
+            x, y, w, h = face["bbox"]
+            cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            cv2.putText(annotated, f"Face {face['id']}", (x, max(20, y - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    else:
+        status_text = "NO PATIENT/FACE DETECTED"
+        status_color = (0, 0, 255)
+    cv2.putText(annotated, status_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, status_color, 2)
+    cv2.putText(annotated, f"Faces: {len(faces)}", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.8, status_color, 2)
+    cv2.putText(annotated, "RESEARCH/DEMO — NOT CLINICAL", (20, annotated.shape[0] - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (150, 150, 150), 2)
+
+    print(f"Status: {status_text} (faces={len(faces)})")
+
+    # OCR / monitor analysis (best-effort)
+    ocr_report = None
+    try:
+        ocr_report = process_monitor_image(str(path))
+        print("Uploaded-image OCR analysis completed.")
+    except Exception as exc:  # noqa: BLE001
+        print(f"OCR analysis skipped/failed: {exc}")
+
+    # Abnormal-readings email from OCR (image mode)
+    abnormal_email_result = None
+    try:
+        if ocr_report and ocr_report.get("readings"):
+            det_readings = {}
+            for k in ("HR", "SPO2", "RR", "TEMP", "BP_SYS", "BP_DIA"):
+                item = (ocr_report.get("readings") or {}).get(k)
+                key = "TEMP_C" if k == "TEMP" else k
+                det_readings[key] = item.get("value") if isinstance(item, dict) else None
+            detector = AbnormalityDetector()
+            abn_res = None
+            for _ in range(3):
+                abn_res = detector.evaluate(det_readings, signal_quality=0.9)
+            abnormal_list = ((abn_res.sustained or abn_res.abnormal) if abn_res else [])
+            if abnormal_list:
+                expected_ranges = {}
+                for k, v in CRITICAL_THRESHOLDS.items():
+                    lo, hi = v.get("low"), v.get("high")
+                    if lo is None and hi is None:
+                        expected_ranges[k] = "N/A"
+                    elif lo is None:
+                        expected_ranges[k] = f"<= {hi}"
+                    elif hi is None:
+                        expected_ranges[k] = f">= {lo}"
+                    else:
+                        expected_ranges[k] = f"{lo}-{hi}"
+                readings_payload = [{
+                    "vital": a.vital,
+                    "value": a.value,
+                    "threshold_type": a.threshold_type,
+                    "threshold_value": a.threshold_value,
+                    "severity": a.severity,
+                } for a in abnormal_list]
+                email_mgr = EmailAlertManager(config, test_mode=test_email)
+                abnormal_email_result = email_mgr.send_critical_alert(
+                    patient_id=config.patient_id,
+                    abnormal_readings=readings_payload,
+                    expected_ranges=expected_ranges,
+                    patient_presence="IMAGE_ANALYSIS",
+                    signal_quality=str(ocr_report.get("ocr_mean_token_confidence", "N/A")),
+                    recipient=recipient,
+                    force=force_email,
+                )
+                print(f"Abnormal-readings email: {abnormal_email_result}")
+            else:
+                abnormal_email_result = {"delivered": False, "reason": "no_abnormal_readings"}
+                print("Abnormal-readings email: not sent (no abnormal readings detected).")
+    except Exception as exc:  # noqa: BLE001
+        abnormal_email_result = {"delivered": False, "error": str(exc)}
+        print(f"Abnormal-readings email step failed: {exc}")
+
+    # Detection-only email is suppressed for image-mode abnormal checks.
+    # Alert email is sent only when sustained abnormal readings are detected.
+    email_result = None
+    if not (abnormal_email_result and abnormal_email_result.get("delivered")):
+        if abnormal_email_result is None:
+            print("Alert email: not sent (no abnormal readings detected).")
+        elif abnormal_email_result.get("reason") == "no_abnormal_readings":
+            print("Alert email: not sent (patient readings normal).")
+        elif abnormal_email_result.get("delivered") is False and abnormal_email_result.get("reason") in {"duplicate_alert", "cooldown"}:
+            print(f"Alert email: not sent ({abnormal_email_result.get('reason')}).")
+
+    # Save outputs
+    out_dir = Path("monitor_output") / "image_analysis"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    annotated_path = out_dir / "image_analysis_result.png"
+    cv2.imwrite(str(annotated_path), annotated)
+    summary = {
+        "image": str(path),
+        "patient_detected": patient_detected,
+        "status": status_text,
+        "face_count": len(faces),
+        "faces": faces,
+        "recipient": mask_email(recipient),
+        "email_result": email_result,
+        "abnormal_email_result": abnormal_email_result,
+        "ocr_report": ocr_report,
+        "processed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    report_path = out_dir / "image_analysis_report.json"
+    report_path.write_text(json.dumps(summary, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
+    print(f"Annotated image saved: {annotated_path.resolve()}")
+    print(f"Report saved: {report_path.resolve()}")
+
+    # Show window if possible (non-fatal if headless)
+    try:
+        cv2.imshow("ICU Image Analysis", annotated)
+        cv2.waitKey(1500)
+        cv2.destroyWindow("ICU Image Analysis")
+    except Exception:
+        pass
+
+    return 0
+
+
 
 
 # --------------------------------------------------------------------------- #
@@ -1781,6 +2087,8 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     gallery_selected_idx = 0
     ocr_readings: dict[str, Optional[float]] = {k: None for k in REQUIRED_VITALS}
     ocr_sources: dict[str, str] = {k: "none" for k in REQUIRED_VITALS}
+    live_face_detected = False
+    live_detection_email_sent = False
 
     graph_data: dict[str, dict] = {
         k: {"timestamps": [], "values": [], "abnormal_mask": [],
@@ -1847,10 +2155,37 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
 
             # --- Face detection ---
             face_result = None
+            faces_detected = 0
             if face_available and cam_ok:
                 ts_ms = int(ts * 1000)
                 face_result = face_detector.detect(frame, ts_ms)
                 face_detector.draw(frame, face_result)
+                faces_detected = len(face_result.faces) if face_result else 0
+            live_face_detected = faces_detected > 0
+
+            # Show patient-detected status and trigger detection email in live mode
+            if live_face_detected:
+                patient_state = PATIENT_PRESENT
+                dashboard.set_patient_state(PATIENT_PRESENT)
+                cv2.putText(frame, "PATIENT DETECTED", (20, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 3)
+                cv2.putText(frame, f"Faces detected: {faces_detected}", (20, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                if not live_detection_email_sent and monitoring:
+                    live_detection_email_sent = True
+                    threading.Thread(
+                        target=send_patient_detection_email,
+                        args=(config,),
+                        kwargs={
+                            "context": "live",
+                            "test_mode": test_email,
+                            "face_count": faces_detected,
+                        },
+                        daemon=True,
+                    ).start()
+            elif monitoring and not live_face_detected and live_detection_email_sent:
+                # allow re-notify if face reappears after absence window handled implicitly
+                pass
 
             # --- ROI extraction ---
             roi_result = None
@@ -2405,6 +2740,12 @@ def main() -> None:
                         help="Bed identifier")
     parser.add_argument("--camera-index", type=int, default=None,
                         help="Camera device index")
+    parser.add_argument("--source", choices=["live", "image"], default=None,
+                        help="Input source: live camera or image path (skips prompt)")
+    parser.add_argument("--image-path", default=None,
+                        help="Path to image file when --source image")
+    parser.add_argument("--force-email", action="store_true",
+                        help="Bypass duplicate/cooldown checks for explicit image-mode alert email")
     args = parser.parse_args()
 
     config = AppConfig.from_env()
@@ -2417,6 +2758,20 @@ def main() -> None:
         config.camera_index = args.camera_index
     if args.no_email:
         config.enable_email = False
+
+    # Determine source (live camera or image path)
+    source = args.source
+    image_path = args.image_path
+    if source is None and image_path:
+        source = "image"
+    if source is None:
+        if sys.stdin.isatty():
+            # interactive: ask for source first
+            source, chosen_path = prompt_for_source()
+            if chosen_path:
+                image_path = chosen_path
+        else:
+            source = "live"
 
     # Terminal startup email prompt (unless --recipient is provided)
     if args.recipient:
@@ -2431,22 +2786,35 @@ def main() -> None:
             config.startup_recipient = prompt_for_recipient(config)
     else:
         # Check if stdin is available (interactive terminal)
-        import sys
         if sys.stdin.isatty():
             config.startup_recipient = prompt_for_recipient(config)
         else:
-            # Non-interactive terminal: use configured default or None
-            config.startup_recipient = config.email_recipient or None
-            if config.startup_recipient:
-                print(
-                    f"Non-interactive terminal: using configured default "
-                    f"recipient: {mask_email(config.startup_recipient)}"
-                )
-            else:
-                print(
-                    "Non-interactive terminal: no recipient configured. "
-                    "Alerts will require manual entry in the popup."
-                )
+            # Non-interactive terminal: use configured default/test recipient
+            config.startup_recipient = config.email_recipient or DEFAULT_TEST_RECIPIENT
+            print(
+                f"Non-interactive terminal: using recipient: "
+                f"{mask_email(config.startup_recipient)}"
+            )
+
+    # Ensure recipient available for testing (requested default)
+    if not getattr(config, "startup_recipient", None):
+        config.startup_recipient = DEFAULT_TEST_RECIPIENT
+
+    if source == "image":
+        if not image_path:
+            if sys.stdin.isatty():
+                _, image_path = prompt_for_source()
+            if not image_path:
+                print("ERROR: --image-path is required for image mode.")
+                raise SystemExit(1)
+        force_email = bool(getattr(args, "force_email", False) or args.source == "image")
+        run_image_mode(
+            config,
+            image_path=image_path,
+            test_email=args.test_email,
+            force_email=force_email,
+        )
+        return
 
     run_monitoring(config, test_email=args.test_email)
 

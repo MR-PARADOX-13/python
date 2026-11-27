@@ -1,9 +1,11 @@
 
+import argparse
 import hashlib
 import json
 import os
 import smtplib
 import ssl
+import sys
 import tempfile
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -11,6 +13,9 @@ from pathlib import Path
 
 import cv2
 
+from abnormality_detector import AbnormalityDetector
+from config import CRITICAL_THRESHOLDS, AppConfig
+from email_alert_manager import EmailAlertManager
 from monitor_image import process_monitor_image
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -150,8 +155,106 @@ def send_demo_email(report):
     return True
 
 
+def run_image_alert_cli(image_path: Path, recipient: str, test_email: bool = False) -> int:
+    """Non-interactive: analyze image, detect sustained abnormalities, send alert."""
+    load_local_env()
+    if not image_path.is_file():
+        print(f"ERROR: Image not found: {image_path}")
+        return 1
+
+    report = process_monitor_image(image_path)
+    readings = {}
+    for k in ("HR", "SPO2", "RR", "TEMP", "BP_SYS", "BP_DIA"):
+        item = (report.get("readings") or {}).get(k)
+        key = "TEMP_C" if k == "TEMP" else k
+        readings[key] = item.get("value") if isinstance(item, dict) else None
+    for k in ("HR", "SPO2", "RR", "TEMP_C", "BP_SYS", "BP_DIA"):
+        readings.setdefault(k, None)
+
+    detector = AbnormalityDetector()
+    abn_res = None
+    for _ in range(3):
+        abn_res = detector.evaluate(readings, signal_quality=0.9)
+    abnormal_list = ((abn_res.sustained or abn_res.abnormal) if abn_res else [])
+
+    expected = {}
+    for k, v in CRITICAL_THRESHOLDS.items():
+        lo, hi = v.get("low"), v.get("high")
+        if lo is None and hi is None:
+            expected[k] = "N/A"
+        elif lo is None:
+            expected[k] = f"<= {hi}"
+        elif hi is None:
+            expected[k] = f">= {lo}"
+        else:
+            expected[k] = f"{lo}-{hi}"
+
+    payload = [{
+        "vital": a.vital, "value": a.value,
+        "threshold_type": a.threshold_type,
+        "threshold_value": a.threshold_value,
+        "severity": a.severity,
+    } for a in abnormal_list]
+
+    print("\n=== ICU Monitor Image Alert (research/demo) ===")
+    print(f"Image: {image_path}")
+    print(f"Readings: {json.dumps(report.get('readings', {}), indent=2, default=str)}")
+    print(f"Missing: {report.get('missing_measurements', [])}")
+
+    result = {
+        "delivered": False,
+        "reason": "no_abnormal_readings",
+        "abnormal_readings": payload,
+    }
+    report["email_sent"] = False
+    report["abnormal_email_result"] = result
+
+    if not payload:
+        print("No abnormal readings detected (patient normal or unreadable as abnormal); email not sent.")
+    else:
+        cfg = AppConfig.from_env()
+        cfg.email_recipient = recipient
+        mgr = EmailAlertManager(cfg, test_mode=test_email)
+        result = mgr.send_critical_alert(
+            patient_id=cfg.patient_id or "PATIENT-001",
+            abnormal_readings=payload,
+            expected_ranges=expected,
+            patient_presence="IMAGE_ANALYSIS",
+            signal_quality=str(report.get("ocr_mean_token_confidence", "N/A")),
+            recipient=recipient,
+            force=True,
+        )
+        report["email_sent"] = bool(result.get("delivered"))
+        report["abnormal_email_result"] = result
+        print(f"Email result: {json.dumps(result, indent=2, default=str)}")
+
+    REPORT_FILE.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    print(f"Report saved to: {REPORT_FILE}")
+    print("Human review required: YES")
+    return 0 if (not payload or result.get("delivered")) else 2
+
+
 def main():
     load_local_env()
+    parser = argparse.ArgumentParser(description="ICU Monitor OCR/alert demo")
+    parser.add_argument("--image", "--image-path", dest="image_path", default=None,
+                        help="Analyze image and (with --recipient) send abnormal alert")
+    parser.add_argument("--recipient", default=None,
+                        help="Recipient email for abnormal alert in non-interactive mode")
+    parser.add_argument("--test-email", action="store_true",
+                        help="Simulate email send (no SMTP)")
+    args = parser.parse_args()
+
+    if args.image_path and args.recipient:
+        raise SystemExit(run_image_alert_cli(
+            Path(args.image_path).expanduser(), args.recipient, args.test_email
+        ))
+    if args.image_path and not args.recipient and not sys.stdin.isatty():
+        print("ERROR: --recipient is required with --image in non-interactive mode.")
+        raise SystemExit(2)
 
     print("\n=== ICU Monitor OCR Demo ===")
     print("Research/demo use only; not for clinical decisions.")
@@ -194,14 +297,12 @@ def main():
     print("\n=== EXTRACTED READINGS ===")
     print(json.dumps(report.get("readings", {}), indent=2))
 
-    print("\nMissing:", report.get("missing_measurements", []))
+    print("Missing:", report.get("missing_measurements", []))
     print("Warnings:", report.get("warnings", []))
     print("Errors:", report.get("errors", []))
     print("Demo status:", status)
 
     if status == "DEMO_ALERT":
-        # Stable key helps prevent repeated sends for the same alert.
-        # This cache applies to this machine/project folder.
         alert_key_data = {
             "readings": report.get("readings", {}),
             "alerts": evaluation.get("alerts", []),

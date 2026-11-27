@@ -64,17 +64,21 @@ class EmailAlertManager:
         signal_quality: str,
         graph_paths: list[str] | None = None,
         report_path: str | None = None,
+        recipient: str | None = None,
+        force: bool = False,
     ) -> dict:
         """Send a critical alert email. Returns delivery result dict."""
         key = self._alert_key(patient_id, abnormal_readings)
 
         # Duplicate prevention
-        if key in self._sent_keys:
+        if key in self._sent_keys and not force:
             return {"delivered": False, "reason": "duplicate_alert"}
 
         # Cooldown
-        if not self._cooldown_ok(key):
+        if not self._cooldown_ok(key) and not force:
             return {"delivered": False, "reason": "cooldown"}
+
+        to_addr = recipient or self.config.email_recipient
 
         # Build email content
         subject = f"ICU CRITICAL ALERT - Patient {patient_id}"
@@ -86,7 +90,7 @@ class EmailAlertManager:
         message = EmailMessage()
         message["Subject"] = subject
         message["From"] = self.config.email_sender
-        message["To"] = self.config.email_recipient
+        message["To"] = to_addr
         message.set_content(body)
 
         delivered = False
@@ -94,7 +98,7 @@ class EmailAlertManager:
 
         if self.test_mode:
             print(f"[TEST MODE] Would send email: {subject}")
-            print(f"  To: {self.config.email_recipient}")
+            print(f"  To: {to_addr}")
             print(f"  Alerts: {[a.get('vital') for a in abnormal_readings]}")
             delivered = True
         else:
