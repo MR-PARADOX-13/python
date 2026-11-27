@@ -260,6 +260,7 @@ from multi_scale_patcher import MultiScalePatcher
 from bedside_monitor_detector import BedsideMonitorDetector, MONITOR_NOT_DETECTED
 from monitor_screen_extractor import MonitorScreenExtractor
 from live_monitor_ocr import LiveMonitorOCR, OCR_IDLE
+from motion_rejection import MotionRejector
 # --------------------------------------------------------------------------- #
 # OCR helper (preserved from original)
 # --------------------------------------------------------------------------- #
@@ -2043,6 +2044,7 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     roi_extractor = ROIDefector()
     ms_patcher = MultiScalePatcher()
     motion_extractor = MotionExtractor(return_flow_field=True)
+    motion_rejector = MotionRejector(k_sigma=2.0)  # paper's 2-sigma criterion
 
     # --- Pipeline B: physical bedside-monitor detection + live OCR ---
     # Kept fully independent from camera-derived physiology (Pipeline A).
@@ -2217,8 +2219,16 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
             # --- Optical flow (whole-frame, feeds DIS and RR) ---
             motion_result = motion_extractor.update(frame)
             frame_flow = None
+            frame_motion_intensity = 0.0
             if motion_result.valid and motion_result.flow_field is not None:
                 frame_flow = motion_result.flow_field
+                frame_motion_intensity = motion_extractor.frame_motion_intensity(frame_flow)
+
+            # --- 2-sigma motion-outlier rejection (paper criterion) ---
+            # Decided per frame; applied to HR/RR below. Rejected estimates are
+            # preserved in motion_rejector.stats for research debugging.
+            motion_reject = motion_rejector.check(frame_motion_intensity)
+            motion_rejected = motion_reject.rejected
 
             # --- ROI extraction ---
             roi_result = None
@@ -2415,6 +2425,18 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                     camera_rr_valid = True
                 else:
                     camera_rr_rejection = rr_meas.rejection_reason
+
+            # --- Apply 2-sigma motion rejection to camera HR/RR ---
+            # Values are preserved in motion_rejector.stats, but marked invalid
+            # for this frame when motion exceeds mean + 2*std (paper criterion).
+            if motion_rejected and monitoring:
+                if camera_hr_valid:
+                    motion_rejector.check(frame_motion_intensity, camera_hr)
+                    camera_hr_valid = False
+                    camera_hr_rejection = "Excessive motion"
+                if camera_rr_valid:
+                    camera_rr_valid = False
+                    camera_rr_rejection = "Excessive motion"
 
             # --- Build camera readings with quality classification ---
             camera_readings: dict[str, Optional[float]] = {
