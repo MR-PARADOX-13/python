@@ -257,6 +257,9 @@ from session_monitor import SessionMonitor
 from heatmap_centre import HeatmapAnalysisCentre
 from motion_extractor import MotionExtractor
 from multi_scale_patcher import MultiScalePatcher
+from bedside_monitor_detector import BedsideMonitorDetector, MONITOR_NOT_DETECTED
+from monitor_screen_extractor import MonitorScreenExtractor
+from live_monitor_ocr import LiveMonitorOCR, OCR_IDLE
 # --------------------------------------------------------------------------- #
 # OCR helper (preserved from original)
 # --------------------------------------------------------------------------- #
@@ -2040,6 +2043,12 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     roi_extractor = ROIDefector()
     ms_patcher = MultiScalePatcher()
     motion_extractor = MotionExtractor(return_flow_field=True)
+
+    # --- Pipeline B: physical bedside-monitor detection + live OCR ---
+    # Kept fully independent from camera-derived physiology (Pipeline A).
+    monitor_detector = BedsideMonitorDetector()
+    screen_extractor = MonitorScreenExtractor()
+    live_ocr = LiveMonitorOCR()
     patch_quality = PatchSignalQualityAnalyzer()
     hr_estimator = HREstimator(preferred_algorithm="DIS")
     rr_estimator = REstimator()
@@ -2090,6 +2099,12 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     dashboard_section = SECTION_LIVE
     gallery_selected_idx = 0
     ocr_readings: dict[str, Optional[float]] = {k: None for k in REQUIRED_VITALS}
+    # Pipeline B (monitor OCR) status for dashboard overlay
+    last_monitor_ocr_state = OCR_IDLE
+    last_monitor_ocr_conf = 0.0
+    last_monitor_ocr_time: Optional[float] = None
+    monitor_state = MONITOR_NOT_DETECTED
+    primary_monitor = None
     ocr_sources: dict[str, str] = {k: "none" for k in REQUIRED_VITALS}
     live_face_detected = False
     live_detection_email_sent = False
@@ -2454,13 +2469,44 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
                 cam_meas = next((m for m in camera_measurements if m.vital == vital), None)
                 combined_status[vital] = cam_meas.status if cam_meas else MeasurementStatus.NOT_AVAILABLE
 
-            # Overlay OCR readings for vitals camera doesn't have
-            # (BP, SpO2, TEMP from monitor; camera doesn't produce these)
+            # --- Pipeline B: dynamic bedside-monitor detection + live OCR ---
+            # Detect the physical monitor, rectify its screen, and OCR it.
+            # No hardcoded coordinates; readings tagged "monitor" (never camera).
+            monitor_tracks = monitor_detector.update(frame, timestamp=ts)
+            monitor_detector.draw(frame, monitor_tracks)
+            monitor_state = monitor_detector.overall_state()
+            primary_monitor = monitor_detector.primary_monitor()
+
             if now - last_ocr_time > ocr_interval:
-                ocr_readings = ocr_readings_from_frame(frame)
                 last_ocr_time = now
+                ocr_ready_img = None
+                if primary_monitor is not None:
+                    screen = screen_extractor.extract(frame, primary_monitor.corners)
+                    if screen is not None:
+                        ocr_ready_img = screen.ocr_ready
+                live_result = live_ocr.process(ocr_ready_img, timestamp=ts)
+                # Map monitor-OCR vitals (TEMP) → pipeline keys (TEMP_C); fresh only
+                fresh = live_ocr.current_values(include_stale=False)
+                ocr_readings = {k: None for k in REQUIRED_VITALS}
+                for ocr_key, val in fresh.items():
+                    key = "TEMP_C" if ocr_key == "TEMP" else ocr_key
+                    if key in ocr_readings:
+                        ocr_readings[key] = val
                 ocr_sources = {k: "monitor" if v is not None else "none"
                               for k, v in ocr_readings.items()}
+                last_monitor_ocr_state = live_result.state
+                last_monitor_ocr_conf = live_result.mean_confidence
+                last_monitor_ocr_time = live_result.last_extraction_time
+
+            # Draw Pipeline B status overlay (monitor detection + OCR)
+            mon_color = (0, 200, 255) if primary_monitor is not None else (120, 120, 120)
+            cv2.putText(frame, f"MONITOR: {monitor_state}", (20, frame.shape[0] - 70),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, mon_color, 1)
+            cv2.putText(frame,
+                        f"OCR: {last_monitor_ocr_state} "
+                        f"conf={last_monitor_ocr_conf:.0f}%",
+                        (20, frame.shape[0] - 52),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, mon_color, 1)
 
             for vital in REQUIRED_VITALS:
                 ocr_val = ocr_readings.get(vital)
