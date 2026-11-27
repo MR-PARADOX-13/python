@@ -2049,6 +2049,13 @@ def run_monitoring(config: AppConfig, test_email: bool = False) -> None:
     monitor_detector = BedsideMonitorDetector()
     screen_extractor = MonitorScreenExtractor()
     live_ocr = LiveMonitorOCR()
+
+    # --- Intel hardware acceleration (optional; CPU fallback always works) ---
+    try:
+        from hardware_accelerator import get_accelerator
+        print(get_accelerator().summary())
+    except Exception as exc:  # noqa: BLE001
+        print(f"Hardware acceleration detection skipped: {exc}")
     patch_quality = PatchSignalQualityAnalyzer()
     hr_estimator = HREstimator(preferred_algorithm="DIS")
     rr_estimator = REstimator()
